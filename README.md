@@ -51,7 +51,8 @@ combinations during preflight rather than silently changing stage settings.
 ├── run_metagenomics_pipeline.sh
 ├── Makefile
 ├── config/
-│   └── database_catalog.json
+│   ├── database_catalog.json
+│   └── metanexus.example.json
 ├── defs/
 │   ├── kraken2_bracken.def
 │   ├── mapping_depth.def
@@ -60,18 +61,22 @@ combinations during preflight rather than silently changing stage settings.
 │   └── vamb.def
 ├── scripts/
 │   ├── check_def_syntax.sh
+│   ├── config_schema.py
 │   ├── execution_plan.py
 │   ├── generate_pipeline_summaries.py
 │   ├── inspect_versions.py
 │   ├── manage_databases.py
+│   ├── resolve_config.py
 │   ├── run_container_tests.sh
 │   ├── validate_pipeline_outputs.py
 │   ├── write_benchmark_manifest.py
 │   ├── write_disk_space_report.py
 │   └── write_error_record.py
 ├── tests/
+│   ├── test_cli_stabilization.py
 │   ├── test_execution_plan.py
 │   ├── test_inspect_versions.py
+│   ├── test_resolve_config.py
 │   └── test_write_disk_space_report.py
 └── containers/                 # Created automatically
 ```
@@ -117,8 +122,9 @@ For every `*_R1.fastq.gz` file, a corresponding `*_R2.fastq.gz` file must exist.
 `-r, --reads-dir DIR` supplies **raw reads**. With fastp enabled, fastp reads
 from this directory and the remaining stages use `OUTDIR/01_qc/trimmed`; with
 `--no-fastp`, they use the raw files directly. `--clean-reads-dir DIR` supplies
-reads already cleaned outside the pipeline and requires `--no-fastp`. The
-external files are consumed in place; the pipeline does not copy or rename
+reads already cleaned outside the pipeline and renders internal `01_fastp`
+`not-applicable` in the effective stage graph (`--no-fastp` is also accepted).
+The external files are consumed in place; the pipeline does not copy or rename
 them. The two directory options are mutually exclusive.
 
 ## Required databases
@@ -180,7 +186,7 @@ bash run_metagenomics_pipeline.sh \
   --outdir ./metagenomics_out
 ```
 
-The script uses Apptainer mode by default. Missing remote images may be pulled automatically when `AUTO_PULL_SIF=true`.
+The script uses Apptainer mode by default. Automatic container pulling has been retired; containers must be prepared beforehand with `make pull-containers` (or `make setup`). If a required `.sif` image is missing, unreadable, or invalid, the stage classifies as `runtime-unavailable`: `--plan` reports `executable=false` and `planned_action="blocked"`, while `--strict-plan`, `--dry-run`, and normal execution exit `1` before creating `OUTDIR`. Passing `--auto-pull-sif` or setting `AUTO_PULL_SIF=true` is rejected with exit code 2.
 
 ## Command-line options
 
@@ -240,19 +246,42 @@ The script uses Apptainer mode by default. Missing remote images may be pulled a
 ./run_metagenomics_pipeline.sh --plan --restart-from 08_checkm2
 ```
 
+### Configuration and effective settings (--config, --print-config)
+
+| Option | Description |
+|---|---|
+| `--config FILE` | Load pipeline options from a versioned JSON configuration file |
+| `--print-config` | Inspect and display effective configuration and provenance without executing analysis or creating `OUTDIR` |
+| `--print-config-format <text\|json>` | Output format for `--print-config`: human-readable table (`text`, default) or machine-readable JSON (`json`) |
+
+```bash
+# Read-only inspection of effective settings with provenance
+./run_metagenomics_pipeline.sh --print-config
+
+# Machine-readable JSON output of effective configuration
+./run_metagenomics_pipeline.sh --print-config --print-config-format json
+
+# Load a JSON configuration file and view merged effective configuration
+./run_metagenomics_pipeline.sh --config config/metanexus.example.json --print-config
+
+# Override configuration file settings with explicit CLI arguments
+./run_metagenomics_pipeline.sh --config config/metanexus.example.json --threads 16 --print-config
+```
+
 ### Paths and resources
 
 | Option | Description |
 |---|---|
+| `--config FILE` | Versioned JSON configuration file defining pipeline settings |
 | `-r, --reads-dir DIR` | Directory containing raw paired-end reads |
-| `--clean-reads-dir DIR` | Directory containing externally cleaned paired-end reads; use with `--no-fastp` |
+| `--clean-reads-dir DIR` | Directory containing externally cleaned paired-end reads (renders `01_fastp` not-applicable) |
 | `--profile PROFILE` | `full`, `taxonomy`, `assembly`, or `custom`; default: `full` |
 | `--taxonomy-only` | Alias for `--profile taxonomy` |
 | `--assembly-only` | Alias for `--profile assembly` |
 | `--kraken2-db DIR` | Kraken2/Bracken database directory |
 | `--checkm2-db FILE` | CheckM2 database file |
 | `--gtdbtk-data-path DIR` | GTDB-Tk reference-data directory |
-| `-a, --assembly-in FILE` | External assembly FASTA; requires `--no-megahit` |
+| `-a, --assembly-in FILE` | External assembly FASTA (renders `02_megahit` not-applicable) |
 | `-o, --outdir DIR` | Output directory; default: `./metagenomics_out` |
 | `--metabinner-scripts-dir DIR` | MetaBinner scripts path; mainly required in Mamba mode |
 | `--binners LIST` | Comma-separated selection: `vamb`, `metabinner`, `comebin`; default: all three |
@@ -263,7 +292,7 @@ The script uses Apptainer mode by default. Missing remote images may be pulled a
 | `--vamb-binsplit-separator CHAR` | Advanced Vamb binsplitting separator; disabled unless explicitly supplied |
 | `--refinement-mode MODE` | Consensus refinement policy: `auto`, `always`, or `never` |
 | `--refinement` / `--no-refinement` | Aliases for `--refinement-mode always` / `never` |
-| `--bins-dir DIR` | Directory containing one final external bin collection; requires `--no-binning` |
+| `--bins-dir DIR` | Directory containing one final external bin collection (renders internal binning/refinement `not-applicable`; `--no-binning` is also accepted) |
 | `--bins-source SOURCE` | `auto`, `vamb`, `metabinner`, `comebin`, `refined`, or `external`; default: `auto` |
 | `--bam-dir DIR` | External `<sample>.sorted.bam` files and `.bai`/`.csi` indexes |
 | `--bam-manifest FILE` | External BAM manifest with `sample_id`, `bam`, and `index` columns |
@@ -271,15 +300,47 @@ The script uses Apptainer mode by default. Missing remote images may be pulled a
 | `--tmpdir DIR` | Base directory for temporary pipeline workspaces (creates an isolated RUN_ID directory below) |
 | `--keep-temporary` | Preserve current execution's temporary workspace after success or failure |
 | `--no-keep-temporary` | Remove current execution's temporary workspace during controlled cleanup (default) |
+| `--start-from STAGE` | Inclusive ordinal start stage (`before-start` stages do not run and satisfy consumers only via valid checkpoints/products or external inputs) |
+| `--stop-after STAGE` | Inclusive ordinal stop stage (`after-stop` stages do not validate inputs/runtimes/DBs or execute) |
 | `--resume` | Reuse valid checkpoints (default) |
 | `--force-stage STAGE` | Force one stage; repeatable, rebuilds its effective descendants |
 | `--restart-from STAGE` | Destructively clears one stage and its effective descendants |
-| `-t, --threads INT` | Number of CPU threads |
-| `-m, --memory INT` | RAM limit in GB |
+| `-t, --threads INT|auto` | Number of CPU threads, or `auto` for canonical detection; default: `auto` |
+| `-m, --memory INT|auto` | RAM limit in GiB, or `auto` for canonical detection; default: `auto` |
 | `-e, --engine MODE` | Execution mode: `apptainer` or `mamba` |
 | `-h, --help` | Display command-line help |
 
-When threads or memory remain set to `auto`, the pipeline detects available resources. It reserves two logical CPU cores on hosts with more than four cores and uses up to 85% of available RAM.
+### Resource resolution contract (--threads, --memory)
+
+MetaNexus separates requested resource declarations from effective concrete execution limits and provenance tracking:
+
+- **Requested fields**: `threads_requested`, `memory_requested` record user or configuration intent (e.g. positive integer or `"auto"`).
+- **Effective fields**: `threads_effective`, `memory_effective` record concrete, positive integer limits used during execution (memory in binary integer GiB: 1 GiB = 1,073,741,824 bytes).
+- **Provenance labels**: `threads_source`, `memory_source` indicate where the effective value originated:
+  - `cli`: Explicit command-line flag (`-t`, `--threads`, `-m`, `--memory`).
+  - `config`: Explicit setting from a JSON configuration file.
+  - `environment`: Explicit setting from environment variables (`THREADS`, `MEMORY`).
+  - `profile`: Preset profile configuration.
+  - `builtin`: Default baseline values.
+  - `scheduler`: Auto-detected from scheduler allocations (`SLURM_CPUS_PER_TASK`, `PBS_NP`, `SLURM_MEM_PER_NODE`). When both Slurm and PBS are present, Slurm is deterministically selected.
+  - `cgroup`: Auto-detected from container or cgroup resource limits (cgroup v2 `cpu.max`/`memory.max` or v1 `cpu.cfs_quota_us`/`memory.limit_in_bytes`). When scheduler and cgroup have the same minimum capacity, `cgroup` wins source attribution.
+  - `auto-detected`: Auto-detected from host hardware capacity (`nproc`/`getconf`/`/proc/cpuinfo` and `MemTotal` from `/proc/meminfo`).
+
+#### Auto-resolution and multi-candidate hierarchy
+
+When threads or memory are set to `auto`, the pipeline collects all applicable finite candidates:
+- **Minimum finite capacity**: Effective capacity is resolved as the minimum finite positive limit among detected scheduler allocations, cgroup limits, and host physical capacity. Raw capacity is never allowed to exceed active cgroup hard limits.
+- **Host-only margins**: Host safety margins (`CPU_RESERVE=2` logical cores when host CPU > 4, and `MEM_FRACTION=85%` of capacity when host RAM >= 4 GiB) apply **only** when host fallback is the selected source and no scheduler or finite cgroup constraint exists. They are never applied to scheduler or cgroup allocations.
+- **Low-memory handling**: Constrained memory between 1 GiB and 3 GiB is used exactly without inflation or upward rounding (the 4 GiB minimum is never applied to constrained limits). Capacity below 1 GiB fails operationally before execution or OUTDIR creation.
+- **Precedence over test hooks**: Test injection hooks (`METANEXUS_TEST_DETECTED_CORES`, `METANEXUS_TEST_DETECTED_MEM_GB`) only mock detected capacity under `auto` and never override explicit numeric CLI, config, or environment requests.
+
+#### Canonical early resolution and mode parity
+
+Resource resolution occurs exactly once during configuration loading, before execution planning, dry-run evaluation, checkpoint compatibility checks, or action assignment:
+- **Mode parity**: For the same invocation and resource environment, `--plan`, `--dry-run`, and normal execution produce identical effective resource values and identical checkpoint reuse decisions.
+- **Read-only evaluation**: `--plan` and `--dry-run` evaluate resources strictly in memory without creating `OUTDIR`, writing temporary files, or triggering container builds.
+- **Checkpoint compatibility**: Checkpoint configuration manifests record concrete effective values (`threads_effective`, `memory_effective`), not unresolved `"auto"`. Checkpoint reuse verification compares effective values and ignores provenance differences so running under different schedulers with identical resource allocations reuses checkpoints without re-execution.
+- **Configuration freeze**: Resolved effective resources are frozen into immutable variables alongside workflow configuration. Any post-freeze attempt to mutate resources is detected and aborts execution with invariant failure (exit code 3).
 
 ### COMEBin training device
 
@@ -320,7 +381,12 @@ bash run_metagenomics_pipeline.sh --binners comebin \
 ```
 
 The CUDA example requires a different COMEBin image built with CUDA-enabled
-PyTorch. Both the device and seed are recorded in the COMEBin checkpoint; a
+PyTorch. Authoritative COMEBin checkpoint compatibility is governed by the
+canonical runtime identity fingerprint (e.g. container image hash or conda-meta package
+manifest), while runtime PyTorch/CUDA diagnostic observations (`pytorch_version`,
+`pytorch_cuda_build`, `pytorch_cuda_available`, `cuda_device_count`) are recorded
+in the checkpoint `.config` for auditability but excluded from compatibility comparison.
+Both the device and seed are recorded in the COMEBin checkpoint; a
 change invalidates COMEBin and its effective descendants, but not independent
 stages such as mapping, Vamb, or MetaBinner.
 
@@ -348,10 +414,7 @@ stages such as mapping, Vamb, or MetaBinner.
 | `--dry-run` | `--no-dry-run` | Disabled |
 | `--force` | `--no-force` | Disabled |
 
-Priority is **script/environment defaults < profile < individual command-line
-stage options**. The profile is resolved first, so for example
-`--profile assembly --no-gtdbtk` and `--no-gtdbtk --profile assembly` have the
-same result. If an individual option is repeated, its last occurrence wins.
+Priority follows the normative precedence ladder: **built-in defaults < profile defaults < supported environment variables < configuration file settings < explicit command-line options**. The profile selector is resolved first (explicit CLI `--profile` > config `profile` > default `full`), so for example `--profile assembly --no-gtdbtk` and `--no-gtdbtk --profile assembly` have the same result. If an individual option is repeated, its last occurrence wins. See [Configuration File and Effective Settings](#configuration-file-and-effective-settings---config---print-config) for full precedence details.
 
 ### Stage dependencies and stopping early
 
@@ -365,17 +428,25 @@ dependencies are:
 - Binning requires only the coverage products consumed by each selected binner;
   these can come from internal mapping or external inputs.
 - Consensus refinement requires at least two selected binners.
-- Reassembly requires effective consensus refinement.
-- CheckM2 requires a resolved bin collection; it can consume direct bins or
-  refined bins and does not itself perform refinement.
+- Reassembly is optional (`--reassembly` / `--no-reassembly`) and consumes the resolved active bin source (`BINS_SOURCE_RESOLVED`: `vamb`, `metabinner`, `comebin`, `refined`, or `external`), whether refinement ran or was skipped.
+- CheckM2 requires a resolved bin collection; it consumes `07_reassembly` when reassembly is enabled or the resolved bin source directly when reassembly is disabled.
 - MAG filtering requires CheckM2.
 - GTDB-Tk and CoverM each require MAG filtering.
-- Mapping requires reads and an assembly. When MEGAHIT is disabled, set the
-  external FASTA with `-a, --assembly-in`; Kraken2 alone does not require one.
+- Mapping requires reads and an assembly. When MEGAHIT is disabled without `--assembly-in`, before-start `02_megahit` requires a valid checkpoint and assembly FASTA (`--assembly-in` supplies an external FASTA without requiring `--no-megahit`); Kraken2 alone does not require an assembly.
 - Summary requires selected MAGs and at least one active tabular result source.
 
-An external assembly is never selected implicitly: `--assembly-in FILE` must
-be paired with `--no-megahit`, and `--megahit` with `--assembly-in` is rejected.
+`--assembly-in FILE` supplies an external assembly and renders internal
+`02_megahit` `not-applicable` in the effective stage graph (`--no-megahit` is
+also accepted for clarity, not required).
+
+### Deterministic External-Source Precedence
+
+Supplying an external input option marks its internal producer `not-applicable` in the effective stage graph without requiring the corresponding `--no-*` disable flag (which remains accepted if you explicitly want `disabled` classification):
+
+1. **Reads**: `--clean-reads-dir DIR` takes precedence as `external-clean` and marks `01_fastp` `not-applicable` without requiring `--no-fastp`. Otherwise, `-r, --reads-dir DIR` resolves to `fastp-clean` when fastp is enabled or `raw` when `--no-fastp` is given. Supplying both `--reads-dir` and `--clean-reads-dir` is mutually exclusive (exit code `2`). Read directories are only inspected when at least one enabled, applicable, in-range, reachable consumer requires reads.
+2. **Assembly**: `-a, --assembly-in FILE` renders `02_megahit` `not-applicable` (without requiring `--no-megahit`) and supplies `CONTIGS` directly to downstream consumers.
+3. **Coverage**: Any external coverage option (`--bam-dir`, `--bam-manifest`, or `--jgi-depth-file`) resolves `COVERAGE_SOURCE=external` and renders `04_mapping` `not-applicable` (without requiring `--no-mapping`). `--bam-dir` and `--bam-manifest` are mutually exclusive; within `--bam-manifest`, omitted index fields resolve deterministically in priority order `${bam}.bai`, `${bam%.*}.bai`, `${bam}.csi`, `${bam%.*}.csi`. Otherwise, `RUN_MAPPING=true` selects `internal` and `RUN_MAPPING=false` selects `none`.
+4. **Bins**: `--bins-dir DIR` resolves `BINS_SOURCE_RESOLVED=external` (with `--bins-source auto|external`) and renders `05a_vamb`, `05b_metabinner`, `05c_comebin`, and `06_refinement` `not-applicable` (without requiring `--no-binning`), routing ownership strictly to `07_reassembly` when enabled or `08_checkm2` when reassembly is disabled (only validated if that direct consumer is in-range and reachable). Otherwise, internal `--binners` order (`vamb,metabinner,comebin`), `--refinement-mode`, and `--bins-source` resolve either `06_refinement` (`refined`) or the selected binner (`05a_vamb`, `05b_metabinner`, `05c_comebin`) directly as the upstream dependency of `07_reassembly` or `08_checkm2`.
 When no active stage needs an assembly, the file is optional. If provided, it is
 validated as a non-empty FASTA. Its path is normalized, the parent directory is
 bind-mounted in Apptainer, and the input file is used in place without copying
@@ -389,11 +460,12 @@ resolved independently as `internal`, `external`, or `none`:
 | Source | Resolution | Mapping stage |
 |---|---|---|
 | `internal` | `RUN_MAPPING=true`; produces BAMs, indexes, and JGI depth | Active |
-| `external` | `RUN_MAPPING=false` and external coverage options supplied | Disabled and absent from the graph |
+| `external` | External coverage options supplied | Not applicable (`04_mapping` omitted from effective graph; `--no-mapping` also accepted) |
 | `none` | `RUN_MAPPING=false` and no external coverage options supplied | Disabled |
 
-Do not pass external coverage options with internal mapping; use
-`--no-mapping` to consume external inputs. External files and databases are
+When external coverage options are supplied, `COVERAGE_SOURCE` resolves to
+`external` and internal `04_mapping` becomes `not-applicable` (`--no-mapping` is
+also accepted for clarity). External files and databases are
 mounted read-only for consumers that need them and are never copied, renamed,
 or deleted. Symlinks used by COMEBin are created inside the pipeline output
 directory and point to those read-only inputs.
@@ -419,11 +491,54 @@ table and validated against the assembly before Vamb runs.
 `--bam-dir` uses `<sample_id>.sorted.bam` and its `<bam>.bai` or `<bam>.csi`
 index. When these names associate unambiguously with active samples, the
 pipeline generates an internal manifest. Otherwise, supply a tab-separated
-`--bam-manifest` with exactly three columns:
+`--bam-manifest` file.
 
-```text
-sample_id    bam    index
-```
+#### BAM Manifest Schema and Identity Contract (`metadata-v1`)
+
+The pipeline supports external BAM manifests via `--bam-manifest FILE` using the
+canonical `metadata-v1` composite input fingerprinting method:
+
+* **Single Authority**: `scripts/execution_plan.py` is the single canonical authority
+  for BAM manifest parsing, index resolution, duplicate validation, and `metadata-v1`
+  fingerprinting. Bash functions serve as thin adapters invoking Python subcommands with
+  `--json` and decoding validated NUL-delimited fields via `decode-external-input`
+  (reading sample execution targets strictly from `"samples"` without regex parsing,
+  `eval`, or `jq`). Malformed JSON, exit-code mismatches, or internal helper failures
+  fail closed with exit code `3`. Invalid manifests are classified as
+  `input_status="invalid"` with `reason_code="external-input-invalid"` and block execution
+  before plan freeze (exit code `0` valid JSON under `--plan`, exit code `1` under
+  `--strict-plan`, `--dry-run`, and normal execution).
+* **TSV Schema**: Supports either a 3-column format (`sample_id\tbam\tindex`) or
+  a 2-column format (`sample_id\tbam`). In 3-column manifests, a dash (`-`) in
+  the index column requests automatic derived index resolution.
+* **Deterministic Index Resolution**: When an index is not explicitly provided,
+  the pipeline searches for index candidates in deterministic priority order:
+  `${bam}.bai`, `${bam%.*}.bai`, `${bam}.csi`, and `${bam%.*}.csi`.
+* **Explicit and Derived Index Formats**: Indexes are explicitly typed as either
+  `role=index index_format=bai` or `role=index index_format=csi`. Replacing a BAI index
+  with a CSI index (or vice versa) strictly invalidates the composite fingerprint even
+  when file size and modification time match. Unsupported index extensions are rejected.
+* **Logical Path Identity**: Canonical serialization strictly uses logical paths (the
+  normalized relative manifest token for relative declarations, or the normalized
+  absolute declaration). Realpaths, manifest parent directories, working directories
+  (CWD), and OUTDIR never enter the digest. Moving a manifest together with its relative
+  BAM/index files preserves identical composite fingerprinting across systems when
+  metadata (size and `mtime_ns`) is preserved. Absolute declarations remain intentionally
+  mount-sensitive.
+* **Comments and Formatting**: Blank lines and comment lines beginning with `#`
+  are permitted and ignored. Trailing whitespace and tabs are handled safely.
+* **Uniqueness & Inode Deduplication**: Sample IDs must be unique across rows.
+  Logical BAM paths and physical files (resolved via device and inode) must be
+  strictly unique; duplicate physical BAM or index files (e.g. through symlinks
+  or hard links) are rejected.
+* **Payload-Free Identity**: BAM and index payload bytes are never read or hashed
+  for identity. The composite fingerprint uses `metadata-v1` canonical serialization
+  consisting of sample ID, logical path, file type (`regular` or `symlink`), target file
+  size in bytes, and target `mtime_ns`. For symlinks, target size and mtime are recorded
+  without leaking the target's absolute physical path into the digest.
+* **Consumer Ownership**: When `--coverage-source external` is active, the external BAM
+  manifest identity is owned exclusively by `05c_comebin` (the direct consumer).
+  `04_mapping` is bypassed and is not assigned BAM manifest identity.
 
 Manifest paths can be absolute or relative to the manifest. Each BAM must be
 non-empty, pass `samtools quickcheck`, and be coordinate sorted. Validation
@@ -516,11 +631,73 @@ selected. A direct `--bins-source vamb|metabinner|comebin` skips refinement
 under `auto`, but all selected binners still execute. Invalid combinations
 fail preflight rather than changing the requested options.
 Use `--bins-dir DIR` to point at one external final bin collection. The option
-requires `--no-binning` and resolves the target to `external` automatically when
-`--bins-source` is left at `auto`. A direct `--bins-source external` also works
-when paired with `--bins-dir DIR`; internal and external collections are not
-mixed in one run. With binning disabled, dependent MAG stages must be disabled
-explicitly as needed.
+renders internal binning (`05a_vamb`, `05b_metabinner`, `05c_comebin`) and
+refinement (`06_refinement`) `not-applicable` in the effective stage graph
+(`--no-binning` is also accepted for clarity) and resolves the target to `external`
+automatically when `--bins-source` is left at `auto`. A direct `--bins-source external`
+also works when paired with `--bins-dir DIR`; internal and external collections are not
+mixed in one run.
+
+#### External Bins Discovery and Identity Contract (`metadata-v1`)
+
+When `--bins-dir DIR` is supplied, external bins are discovered and fingerprinted
+under the `metadata-v1` composite input method:
+
+* **Single Authority**: `scripts/execution_plan.py` is the sole canonical authority for
+  bins discovery, bounded FASTA validation (strictly ASCII whitespace), duplicate inode
+  detection, normalized `.fa` destination collision detection
+  (`bin-cache-name-collision`), and `metadata-v1` fingerprinting. Bash delegates through
+  thin adapters requesting `--json` and decoding via `decode-external-input` without
+  regex JSON parsing, `eval`, or `jq`. External bin cache materialization in
+  normal runs is deferred until after canonical plan executability is enforced.
+* **Non-Recursive Discovery**: Only regular files and symlinks located directly
+  within `--bins-dir` matching `.fa`, `.fna`, or `.fasta` (case-sensitive) are
+  considered. Hidden files (`.*`) and subdirectories are ignored.
+* **Bounded IUPAC FASTA Validation**: To prevent high I/O overhead on large bin
+  collections, FASTA validation reads at most 65,536 bytes from the beginning of
+  each candidate file. Leading blank lines are ignored; the first non-empty line must
+  begin with `>`. At least one subsequent non-empty sequence line must be present within
+  the bounded prefix. After stripping ASCII whitespace, sequence characters must belong
+  strictly to the standard IUPAC nucleotide alphabet (`ACGTURYSWKMBDHVN`, case-insensitive).
+  Digits (0-9), punctuation (`-`, `.`, `*`), and empty sequences are strictly rejected.
+  Complete FASTA files are never hashed or read into memory.
+* **Logical Path Identity & Root Invariance**: Each bin member is serialized using its
+  logical path relative to the bins root (i.e. its filename), its entry type
+  (`regular` or `symlink`), target size in bytes, and target `mtime_ns`. The bins root path,
+  parent directory, realpath, CWD, OUTDIR, device, and inode numbers never enter the digest.
+  Moving a bins root directory preserves identical composite fingerprinting across systems
+  when filenames, sizes, and timestamps are preserved.
+* **Symlink & Inode Invariant**: Symlinks are resolved to target metadata while recording
+  the link entry type as `symlink`. Symlink target absolute paths are excluded from the digest.
+  Multiple links pointing to the same underlying physical file (device + inode) are rejected
+  as invalid duplicates.
+* **Consumer Ownership**: External bins identity is assigned to the direct consumer:
+  `07_reassembly` when reassembly is enabled, or `08_checkm2` when reassembly is
+  disabled.
+* **Member Count Invariant**: Checkpoint manifests record `external_input_member_count`.
+  On checkpoint reuse, both fingerprint equality and member count equality are
+  strictly verified; a matching fingerprint with mismatched member count fails
+  immediately with exit code 3.
+* **Observational Metadata Limitations**: The `metadata-v1` method operates on
+  filesystem metadata (target file size in bytes, nanosecond modification time
+  `mtime_ns`, and entry type). If files are modified without updating their
+  timestamps or sizes, or on filesystems without sub-second timestamp resolution,
+  changes could go undetected. Normal filesystem operations that alter size or
+  `mtime` will correctly invalidate the composite fingerprint.
+* **Read-Only Mode Parity**: `--plan` and `--dry-run` perform identical discovery
+  and fingerprint calculations completely in memory without creating `OUTDIR`,
+  temporary files, or external bin caches. Normal execution materializes the
+  external bins cache in `00_inputs/external_bins/current/final_bins`.
+* **Execution Concurrency & Generation Pinning**: Normal runs acquire a
+  non-blocking exclusive `flock` on `OUTDIR/.metanexus-run.lock` before writing
+  persistent outputs or checkpoints; a second concurrent run targeting the same
+  `OUTDIR` fails fast with exit code `1` while independent `OUTDIR` paths run
+  concurrently, and read-only modes (`--plan`, `--dry-run`, `--print-config`,
+  `--versions`) never acquire run locks. Direct external-bins consumers
+  (`07_reassembly`, or `08_checkm2` when reassembly is disabled) resolve and pin
+  the active canonical generation (`00_inputs/external_bins/generations/<id>/final_bins`)
+  under a shared `.in-use.lock` lease so concurrent cache rotation/pruning
+  never deletes an active generation during validation or stage execution.
 
 Normalized bins are exposed at:
 
@@ -565,15 +742,26 @@ bash run_metagenomics_pipeline.sh --profile custom --no-fastp --no-kraken2 \
   --no-gtdbtk --no-coverm --no-summary
 ```
 
-Use `--stop-after <stage>` to finish successfully after a stage has completed
-and its outputs have been validated. Accepted values are `mapping`, `binning`,
-`refinement`, `reassembly`, `checkm2`, `mag-filtering`, `gtdbtk`, `coverm`, and
-`summary`. The selected stage must be enabled and its dependencies must be
-satisfied. For example:
+Use `--start-from <stage>` and `--stop-after <stage>` to bound an inclusive ordinal
+execution range across `--plan`, `--plan --strict-plan`, `--dry-run`, and normal
+execution. Both options accept canonical stage IDs (`01_fastp`, `03_kraken2`,
+`02_megahit`, `04_mapping`, `05a_vamb`, `05b_metabinner`, `05c_comebin`,
+`06_refinement`, `07_reassembly`, `08_checkm2`, `09_filter_mags`, `10_gtdbtk`,
+`11_coverm`, `12a_taxonomy_summary`, `12b_mag_summary`, `12c_run_overview`) or
+their exact public aliases (`fastp`, `kraken2`, `megahit`, `mapping`, `vamb`,
+`metabinner`, `comebin`, `refinement`, `reassembly`, `checkm2`, `mag-filtering`,
+`gtdbtk`, `coverm`, `taxonomy-summary`, `mag-summary`, `run-overview`). Unknown,
+ambiguous prefixes, legacy umbrella names (such as `binning` or `summary`), or
+ranges where `order(start) > order(stop)` exit with code `2` before planning or
+creating `OUTDIR`. Stages before `--start-from` never run implicitly and satisfy
+in-range consumers only through valid prior checkpoints/products or explicit
+external inputs (`--clean-reads-dir`, `-a/--assembly-in`, `--bam-dir`/`--bam-manifest`,
+`--jgi-depth-file`, `--bins-dir`); stages after `--stop-after` are marked
+`out-of-range` and never probe runtimes, databases, checkpoints, or inputs. For example:
 
 ```bash
 bash run_metagenomics_pipeline.sh --reads-dir /data/reads \
-  --kraken2-db /databases/kraken2 --stop-after binning
+  --kraken2-db /databases/kraken2 --start-from 01_fastp --stop-after 05a_vamb
 ```
 
 The final summary uses the available MAG FASTA list as its base and adds
@@ -617,15 +805,17 @@ bash run_metagenomics_pipeline.sh --profile taxonomy \
 
 ```bash
 bash run_metagenomics_pipeline.sh --profile taxonomy \
-  --clean-reads-dir /data/clean_reads --no-fastp \
+  --clean-reads-dir /data/clean_reads \
   --kraken2-db /db/kraken2
 ```
+
+> Note: `--clean-reads-dir` renders `01_fastp` `not-applicable`; `--no-fastp` is accepted for clarity but not required.
 
 ### Assembly-only with externally cleaned reads
 
 ```bash
 bash run_metagenomics_pipeline.sh --profile assembly \
-  --clean-reads-dir /data/clean_reads --no-fastp \
+  --clean-reads-dir /data/clean_reads \
   --checkm2-db /db/checkm2/uniref100.KO.1.dmnd \
   --gtdbtk-data-path /db/gtdbtk
 ```
@@ -634,11 +824,13 @@ bash run_metagenomics_pipeline.sh --profile assembly \
 
 ```bash
 bash run_metagenomics_pipeline.sh --profile assembly \
-  --no-megahit --assembly-in /data/assembly/final.contigs.fa \
-  --clean-reads-dir /data/clean_reads --no-fastp \
+  --assembly-in /data/assembly/final.contigs.fa \
+  --clean-reads-dir /data/clean_reads \
   --checkm2-db /db/checkm2/uniref100.KO.1.dmnd \
   --gtdbtk-data-path /db/gtdbtk
 ```
+
+> Note: Neither `--no-megahit` nor `--no-fastp` is required here because `--assembly-in` and `--clean-reads-dir` render internal `02_megahit` and `01_fastp` `not-applicable` automatically.
 
 ### Custom stage selection
 
@@ -721,8 +913,8 @@ make test-dry-run PROFILE=assembly RUN_MEGAHIT=no \
   GTDBTK_DATA_PATH=/db/gtdbtk
 ```
 
-For an external assembly, `RUN_MEGAHIT=no` explicitly passes `--no-megahit`;
-setting `ASSEMBLY_IN` alone does not disable MEGAHIT.
+Setting `RUN_MEGAHIT=no` passes `--no-megahit`; supplying `ASSEMBLY_IN` also
+renders internal `02_megahit` `not-applicable` in the effective stage graph.
 
 Dry-run examples for binner selection:
 
@@ -859,6 +1051,32 @@ Important outputs include:
 - `12_summary/run_overview.tsv`: Technical execution overview, stage statuses, and environment inventories.
 - `logs/disk_space.tsv`: Structured disk space assessment and operational telemetry for the active run.
 - `logs/`: step-specific execution logs and generated helper scripts.
+
+### On-Demand Output Directory Materialization
+
+MetaNexus implements strict on-demand directory materialization derived directly from the canonical frozen execution plan. The pipeline does not eagerly create the analytical directory hierarchy upfront. Instead:
+
+1. **Minimum Central Infrastructure**: A real executable execution creates only the central infrastructure required for operational coordination:
+   - Root output directory (`OUTDIR`);
+   - Operational logs directory (`logs/` and `logs/mamba_scripts/`);
+   - Checkpoint state store (`.checkpoints/`).
+   Zero analytical stage directories are created at pipeline startup.
+
+2. **On-Demand Materialization**: Persistent and temporary analytical directories are materialized only when the respective stage is about to write (`planned_action` is `run`, `force`, or `restart`).
+
+3. **Immediate Approved Parents**: Intermediate parent directories required by a writing stage (such as `05_binning` for `04_mapping`'s contig depth matrix `05_binning/depth_matrix.txt`) are materialized on-demand without eagerly materializing child method subdirectories (`vamb/`, `metabinner/`, `comebin/`).
+
+4. **Non-Executing and Reused Stages**: Analytical directories are never created for stages that are:
+   - **Disabled** (e.g., `--no-fastp` does not create `01_qc/`);
+   - **Not applicable** (e.g., `--profile taxonomy` does not create `02_assembly/`, `04_mapping/`, `05_binning/`, etc.);
+   - **Blocked** (e.g., missing dependencies or unconfigured databases);
+   - **Reused** (valid checkpoints and products from prior runs are reused without directory re-creation);
+   - **Outside the effective execution plan** (e.g., stages downstream of `--stop-after <stage>`).
+
+5. **Terminal and Dry-Run Invocations**:
+   - Terminal inspection modes (`--help`, `--version`, `--versions`, `--plan`, `--print-config`) never create `OUTDIR` or analytical directories.
+   - Dry-run mode (`--dry-run`) performs full validation and plan preview without creating `OUTDIR` or any persistent or temporary directories on disk: dry-run with an executable plan returns `0`, whereas dry-run with required blocked stages reports the blockers and returns `1` (`--plan` mode remains descriptive and may return `0` with blocked stages).
+   - Runs that fail pre-flight validation abort without creating analytical directories.
 
 ## Configurable MAG filtering
 
@@ -1032,7 +1250,7 @@ The summary stage is divided into three distinct logical checkpoints under `OUTD
 #### Dependency Graph and Invalidation Isolation
 - **Kraken2 / Bracken changes**: Invalidate `12a_taxonomy_summary` and `12c_run_overview`. They **never** invalidate `12b_mag_summary`.
 - **CheckM2 / Filter Thresholds / GTDB-Tk / CoverM changes**: Invalidate `12b_mag_summary` and `12c_run_overview`. They **never** invalidate `12a_taxonomy_summary`.
-- **Inventory changes**: Only invalidate `12c_run_overview`.
+- **Inventory and Bookkeeping Isolation**: Mutable per-run bookkeeping (`resume_plan.tsv`, `run_status.tsv`) and regenerated inventories (`software_versions.tsv`, `database_versions.tsv`) are excluded from `12c_run_overview` checkpoint compatibility comparison to prevent spurious checkpoint invalidation across identical runs. Only genuine changes to stable summary inputs (e.g. biological tables or pipeline configuration) trigger re-execution.
 - **Independent Execution**:
   - `--force-stage taxonomy-summary` reruns `12a_taxonomy_summary` and updates `12c_run_overview`, leaving `12b_mag_summary` intact.
   - `--force-stage mag-summary` reruns `12b_mag_summary` and updates `12c_run_overview`, leaving `12a_taxonomy_summary` intact.
@@ -1363,7 +1581,11 @@ The Vamb checkpoint records its effective version and image URI/fingerprint,
 assembly and generated abundance-table fingerprints, ordered abundance header
 and sample names, binsplitting state/separator, `VAMB_MINFASTA` meaning and
 value, other effective Vamb parameters, and the normalized final-bin path.
-Changing any Vamb input or option rebuilds Vamb and only its effective
+Authoritative checkpoint compatibility is governed by the functional contig
+threshold `vamb_internal_min_contig_len`; operational details such as
+`vamb_default_threads` are recorded as diagnostics and do not invalidate
+valid checkpoints.
+Changing any functional Vamb input or option rebuilds Vamb and only its effective
 descendants (for example refinement and CheckM2 when they consume Vamb bins);
 it does not invalidate Kraken2, MEGAHIT, mapping, or independent binners.
 Failed or forced Vamb runs clean only Vamb-controlled outputs under `OUTDIR`.
@@ -1419,8 +1641,8 @@ bash run_metagenomics_pipeline.sh --profile full --reads-dir /data/reads \
 bash run_metagenomics_pipeline.sh --profile full --reads-dir /data/reads \
   --force-stage kraken2 --force-stage checkm2
 
-# Restart mapping and its effective consumers only, using external coverage
-bash run_metagenomics_pipeline.sh --profile assembly --no-mapping \
+# Restart vamb and its effective consumers only, using external coverage (`04_mapping` becomes not-applicable without requiring `--no-mapping`)
+bash run_metagenomics_pipeline.sh --profile assembly \
   --jgi-depth-file /data/coverage/depth.txt --binners vamb \
   --restart-from vamb
 ```
@@ -1584,24 +1806,37 @@ functional identity.
 
 When a known fingerprint is available it is compared first; a known version or
 release is also compared. Paths, URIs, size, and mtime do not invalidate
-analytically identical resources. A missing historical identity follows the
-legacy migration policy; a newly written checkpoint must have a known runtime
-version or runtime fingerprint. An `unknown` value is never used as a matching
-identity.
+analytically identical resources. External-input fingerprints use explicit
+states (`none`, `resolved`, `unknown`, `unavailable`, `not-applicable`) so
+stages without external inputs never fail on empty hashes while input-bearing
+stages require a resolved digest. Checkpoint writing requires resolved
+applicable tool, runtime, and database identities plus valid external-input
+state; checkpoint reuse requires compatible configuration, external-input
+fingerprints, and tool/runtime/database identities (`unknown == unknown` is
+never accepted as compatible).
 
-The order is: resolve active/applicable stages and current runtimes/databases;
-calculate their identities; load producer identities from existing checkpoint
-manifests; compare each stage's checkpoint; freeze the plan; build and publish
-the inventory generation; then execute. Inventory TSVs are not read to make
-reuse decisions. A changed functional identity rebuilds only its consuming
-stage and effective descendants in the active dependency graph. For example,
-Kraken2/Bracken changes do not rebuild the MAG branch, and CoverM changes do
-not invalidate GTDB-Tk.
+The canonical runtime lifecycle order is: collect the preliminary execution
+plan; resolve current tool, runtime, database, and external-input identities;
+validate the identity plan; evaluate checkpoint compatibility and assign final
+stage actions; validate and freeze the final execution plan and precondition
+snapshots; enforce plan executability; and only then enter `--dry-run` or normal
+execution. Software (`logs/software_versions.tsv`) and database
+(`logs/database_versions.tsv`) inventories render directly from the frozen
+authoritative identity registry without rerunning separate detectors. Inventory
+TSVs are not read to make reuse decisions. A changed functional identity
+rebuilds only its consuming stage and effective descendants in the active
+dependency graph. For example, Kraken2/Bracken changes do not rebuild the MAG
+branch, and CoverM changes do not invalidate GTDB-Tk.
 
-Dry-run performs only read-only resolution and queries, constructs inventory
-rows in memory, and reports the paths and entry/unknown/unavailable counts it
-would publish. It does not create the inventory directory, TSVs, checkpoints,
-or analytical outputs. The inventories are protected from stage cleanup,
+Dry-run consumes the same frozen final plan and enforces plan executability: if
+any required effective stage is `blocked`, `--dry-run` reports the blocking
+stage IDs and reasons, does not print `"Pre-flight OK"` or describe blocked
+stages as checkpoint cleanup/executable commands, creates no persistent files or
+directories, and exits nonzero (`1`). When the plan is executable, dry-run
+performs only read-only resolution and queries, constructs inventory rows in
+memory, and reports the paths and entry/unknown/unavailable counts it would
+publish without creating the inventory directory, TSVs, checkpoints, or
+analytical outputs. The inventories are protected from stage cleanup,
 `--force-stage`, `--restart-from`, and selective invalidation.
 
 Limitations: version options and labels vary between tool/image releases, so
@@ -2007,35 +2242,40 @@ MetaNexus provides a canonical terminal inspection mode, `--plan`, allowing user
 | **Read-only contract** | Strictly enforced: no `OUTDIR` creation, no checkpoint modification, no TSV writes | Execution preview: requires `OUTDIR` path resolution |
 | **Action evaluation** | Evaluates and explains decisions for all 16 pipeline stages | Filters and prints commands for runnable stages based on plan |
 | **Output formats** | Formatted ASCII table or canonical JSON schema | Shell command blocks printed to stdout |
-| **Gating** | `--strict-plan` exits with code 1 if any required stage is blocked | Exits with failure code if preflight validation fails |
+| **Gating** | `--plan` remains descriptive and may exit 0 with blocked stages; `--strict-plan` exits with code 1 if any required stage is blocked | Exits 0 with an executable plan; exits 1 if any required stage is blocked or preflight validation fails |
 | **Side effects** | Pure read-only; no disk writes or container executions | Previews commands without executing analytical tools |
 
 ### 2. Canonical Stage Record
 
-The planner produces a 24-field canonical record for each stage:
+The planner produces a 29-field canonical record for each stage:
 
 | Field | Type | Description |
 |---|---|---|
 | `stage_id` | string | Canonical identifier (e.g., `01_fastp`, `08_checkm2`) |
+| `display_order` | integer | Topological display order (`1..16`) in the authoritative registry |
 | `stage_name` | string | Display name (e.g., `fastp`, `checkm2`) |
+| `enabled` | boolean | Mirror of `configured_enabled` in serialized JSON (range exclusion is represented by `range_status` and `planned_action=out-of-range`) |
 | `configured_enabled`| boolean | Whether the stage is enabled by profile and CLI options |
 | `required` | boolean | `true` only when enabled, applicable, in the effective workflow, and non-informational |
 | `requested_action` | enum | User intent: `normal`, `force`, or `restart` |
 | `applicability` | enum | Workflow eligibility: `applicable`, `not-applicable`, or `indeterminate` |
-| `planned_action` | enum | Executable decision: `run`, `reuse`, `force`, `restart`, `disabled`, `not-applicable`, `blocked` |
+| `range_status` | enum | Range classification: `before-start`, `in-range`, or `after-stop` |
+| `planned_action` | enum | Executable decision: `run`, `reuse`, `force`, `restart`, `disabled`, `not-applicable`, `out-of-range`, `blocked` |
 | `checkpoint_path` | string | Path to the stage `.done` checkpoint |
-| `checkpoint_status`| enum | `missing`, `valid`, `invalid`, `stale`, `legacy`, `not-applicable`, `not-inspected` |
+| `checkpoint_status`| enum | `missing`, `valid`, `invalid`, `stale`, `legacy`, `not-applicable`, `not-inspected`, `not-checked` |
 | `checkpoint_reason`| string/null | Reason checkpoint is stale, invalid, or legacy |
-| `input_status` | enum | `available`, `unknown`, `unavailable`, `invalid`, `not-configured`, `not-applicable`, `indeterminate` |
-| `runtime_status` | enum | Availability of container image or local executable |
-| `database_status` | enum | Configuration and presence of reference database files |
-| `output_status` | enum | `available`, `missing`, `invalid`, `unknown`, `not-applicable`, `not-inspected` |
-| `validation_status`| enum | `valid`, `valid-with-warnings`, `invalid`, `failed`, `not-performed`, `not-applicable`, `not-inspected` |
+| `input_status` | enum | `available`, `unknown`, `unavailable`, `invalid`, `not-configured`, `not-applicable`, `indeterminate`, `not-checked` |
+| `runtime_status` | enum | Availability of container image or local executable (`not-checked` out of range) |
+| `database_status` | enum | Configuration and presence of reference database files (`not-checked` out of range) |
+| `output_status` | enum | `available`, `missing`, `invalid`, `unknown`, `not-applicable`, `not-inspected`, `not-checked` |
+| `validation_status`| enum | `valid`, `valid-with-warnings`, `invalid`, `failed`, `not-performed`, `not-applicable`, `not-inspected`, `not-checked` |
 | `invalidated_by` | list | List of upstream stage IDs that invalidated this stage |
 | `blocking_stage` | string/null | Primary upstream stage ID causing this stage to be blocked |
+| `blocked_by` | string/null | Blocking stage or prior-stage dependency ID (`none` when unblocked) |
 | `reason_code` | string | Primary decision reason code determining `planned_action` |
 | `reason_detail` | string/null | Human-readable explanation of the primary reason |
 | `diagnostic_codes` | list | Ordered, unique secondary observations (e.g., `forced-by-user`, `restart-boundary`) |
+| `direct_dependencies`| list | Effective direct upstream stage IDs after substitution and binner selection |
 | `dependencies` | list | Direct upstream dependencies in the static graph |
 | `downstream` | list | Direct downstream dependencies in the static graph |
 | `primary_output` | string | Canonical primary analytical output directory or file |
@@ -2045,22 +2285,26 @@ The planner produces a 24-field canonical record for each stage:
 
 The canonical decision engine resolves actions in strict precedence order:
 
-1. **Disabled**: If `configured_enabled=false`, `planned_action=disabled`, `reason_code=stage-disabled`, `required=false`. Precedes all resource checks.
-2. **Not Applicable**: If `applicability=not-applicable`, `planned_action=not-applicable`, `reason_code=stage-not-applicable`, `required=false`. Precedes all resource checks.
-3. **Indeterminate Applicability**: If `applicability=indeterminate`, `planned_action=blocked`, `reason_code=applicability-indeterminate`.
-4. **Precondition Blockage**:
+1. **Out of Range**: If `range_status` is `before-start` or `after-stop`, `planned_action=out-of-range`, `reason_code=before-start-stage` or `after-stop-stage`, `required=false`, and `input_status`/`runtime_status`/`database_status`/`checkpoint_status`/`output_status`/`validation_status` remain `not-checked`.
+2. **Disabled**: If `configured_enabled=false`, `planned_action=disabled`, `reason_code=stage-disabled`, `required=false`. Precedes all resource checks.
+3. **Not Applicable**: If `applicability=not-applicable`, `planned_action=not-applicable`, `reason_code=stage-not-applicable`, `required=false`. Precedes all resource checks.
+4. **Indeterminate Applicability**: If `applicability=indeterminate`, `planned_action=blocked`, `reason_code=applicability-indeterminate`.
+5. **Functional Dependency & Before-Start Prior-Product Blockage**:
+   - Upstream in-range dependency blocked or disabled: `planned_action=blocked`, `reason_code=dependency-blocked`, `blocking_stage=<id>`, `blocked_by=<id>`.
+   - Upstream `before-start` dependency lacks a valid `.done`/`.config` checkpoint (`step=<stage_id>`), compatible functional/external-input manifest, or structurally valid product (and has no explicit external substitute): `planned_action=blocked`, `reason_code=missing-prior-stage-output`, `blocking_stage=<id>`, `blocked_by=<id>`.
+6. **External Input / Runtime / Database Precondition Blockage**:
    - External inputs missing or unconfigured: `planned_action=blocked`, `reason_code=external-input-missing`.
    - Runtime container or executable missing: `planned_action=blocked`, `reason_code=runtime-unavailable`.
    - Reference database unconfigured or corrupt: `planned_action=blocked`, `reason_code=database-not-configured`.
-   - Upstream dependency blocked: `planned_action=blocked`, `reason_code=dependency-blocked`, `blocking_stage=<id>`.
    - If blocked under `--force-stage`, `diagnostic_codes` records `forced-by-user`.
-   - If blocked under `--restart-from`, `diagnostic_codes` records `restart-target`.
-5. **Forced / Restarted**:
+   - If blocked under `--restart-from`, `diagnostic_codes` records `restart-boundary`.
+7. **Forced / Restarted**:
    - Target of `--force-stage`: `planned_action=force`, `reason_code=forced-by-user`.
    - Boundary of `--restart-from`: `planned_action=restart`, `reason_code=restart-boundary`.
    - Downstream of forced stage: `planned_action=run`, `reason_code=upstream-forced`, `invalidated_by=[<target>]`.
    - Downstream of restart boundary: `planned_action=run`, `reason_code=downstream-of-restart`, `invalidated_by=[<target>]`.
-6. **Checkpoint Inspection**:
+   - Downstream invalidated by upstream rebuild: `planned_action=run`, `reason_code=upstream-invalidated`, `invalidated_by=[<producer>]`.
+8. **Checkpoint Inspection**:
    - Missing checkpoint: `planned_action=run`, `reason_code=checkpoint-missing`.
    - Legacy checkpoint (`.done` without `.config`): `planned_action=run`, `reason_code=checkpoint-legacy`.
    - Invalid / corrupt checkpoint: `planned_action=run`, `reason_code=checkpoint-invalid`.
@@ -2075,7 +2319,7 @@ The canonical decision engine resolves actions in strict precedence order:
 
 ### 5. Executability and Exit Codes
 
-A plan is executable (`executable: true`) if and only if **no required stage is blocked**. Blocked non-required stages (e.g., an unconfigured database for an optional stage) do not prevent execution.
+A plan is executable (`executable: true`) if and only if **no required stage is blocked**. Blocked non-required stages (e.g., an unconfigured database for an optional stage) do not prevent execution. In normal execution, a non-executable plan (`executable: false`) stops before initializing persistent `OUTDIR` infrastructure or starting any stage, reports every blocking stage and reason, and exits with operational failure code `1`. In `--dry-run`, an executable plan returns `0` and creates no persistent output, whereas a plan with required blocked stages reports the blocking stage IDs and reasons without printing `"Pre-flight OK"` or checkpoint removal for blocked stages, creates no persistent output, and returns `1`. Descriptive `--plan` mode remains separate and may return `0` with blocked stages (`--plan --strict-plan` returns `1` when `executable: false`).
 
 | Exit Code | Condition | Description |
 |---|---|---|
@@ -2089,15 +2333,426 @@ A plan is executable (`executable: true`) if and only if **no required stage is 
 When serialized to JSON, missing scalar fields are represented as `null`, empty list fields as `[]`, and list fields are guaranteed ordered and duplicate-free. Top-level fields include:
 - `schema_version`: `"1"`
 - `pipeline`: `{ "name": "MetaNexus", "version": "0.3.2", "release_status": "development", "profile": "<profile>" }`
-- `plan`: Array of 24-field canonical stage records
-- `summary`: Counts of stages in each planned action state (`run`, `reuse`, `force`, `restart`, `disabled`, `not_applicable`, `blocked`)
+- `plan`: Array of 29-field canonical stage records
+- `summary`: Counts of stages in each planned action state (`run`, `reuse`, `force`, `restart`, `disabled`, `not_applicable`, `out_of_range`, `blocked`)
 - `executable`: Boolean indicating whether all required stages can execute without blockage
 
 ### 7. Current Implementation Bounds and Limitations
 
-- **Pure Read-Only Bounds**: Pure read-only validators inspect file headers, existence, and sizes; deep recalculations (e.g., hashing multi-gigabyte GTDB-Tk data directories) are bounded to preserved metadata.
+- **Pure Read-Only Stage-Product & Metadata Bounds**: Before-start and checkpoint stage-product validation is strictly read-only and never invokes `samtools` or external analytical tools. Canonical Python validators in `scripts/execution_plan.py` (`validate-product`) perform complete FASTQ record and gzip stream validation (including per-record sequence/quality length equality), complete BGZF block stream validation (including CRC32, ISIZE, and canonical 28-byte EOF marker) plus binary BAM header validation (without semantic BAM alignment record decoding), bounded BAI and CSI binary index framing validation (without resolving index offsets against BAM payloads), and typed schema/range validation for Kraken output, Kraken report, Bracken, and JGI depth tables; deep database and external directory identity remains bounded to preserved `metadata-v1` sizes, mtimes, and keyfiles without hashing multi-gigabyte GTDB-Tk data directories.
 - **Dynamic Binner Outputs**: Direct bin collections and refinement products are generated during stage execution; pre-run plan inspection models static dependencies and declared boundaries.
 - **Plan Immutability**: After freeze in `collect_execution_plan`, any mutation of `STAGE_ACTION` triggers exit code 3.
+
+---
+
+## Output-Ownership Registry & Read-Only Cleanup Planning (F-09A)
+
+MetaNexus maintains a strictly declarative, read-only canonical output-ownership registry in [`scripts/execution_plan.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/execution_plan.py) (`OUTPUT_REGISTRY_SCHEMA_VERSION = "1"`).
+
+> **F-09A Scope Boundary**: F-09A is **strictly declarative and read-only**. It does **not** move, delete, rename, stage, atomically publish, replace, migrate outputs, execute cleanup on disk, or write persistent artifact inventories.
+
+### 1. Purpose and Canonical Structure
+
+- **Single Canonical Source**: All declared products live in `AUTHORITATIVE_OUTPUT_REGISTRY` inside [`scripts/execution_plan.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/execution_plan.py). `run_metagenomics_pipeline.sh` validates registry and Bash product/checkpoint parity without duplicating the registry in Bash.
+- **16-Stage Coverage Plus Reserved `pipeline` Scope**: All 16 F-08 stages (`01_fastp` through `12c_run_overview`) match `STAGE_IDS` in exact topological order (`03_kraken2` uses `03_kraken2/` as its contractual `primary_output`). The synthetic `pipeline` scope is permitted exclusively in the output registry for global infrastructure (shared parent roots, global logs/status, and F-06 external bins cache); `validate_stage_registry` rejects `pipeline`, it is absent from `GRAPH_CHILDREN`/`GRAPH_PARENTS` and `affected_stages`, and `--cleanup-from pipeline` exits with code `2`.
+- **Closed Schema & `path_expression` Classification**: Each product declares `stage_id`, `product_id`, `relative_path`, `path_kind`, `path_expression` (`literal`, `template`, or `glob`), `ownership`, `publication_class`, `required`, `empty_policy`, `member_policy`, `validator`, `cleanup_scope`, and `checkpoint_relevant`, plus optional hierarchy/sharing links (`parent_product_id`, `contains_products`, `shared_group`, `notes`).
+- **Closed Template & Glob Contract**: Templates (`path_expression="template"`) allow only closed placeholders (`sample`, `completeness`, `contamination`, `min_contig_len`, `part`, `stage_or_sample`) per declared `ALLOWED_TEMPLATE_PLACEHOLDERS_BY_PRODUCT` and forbid glob syntax; pure read-only helper `substitute_output_template(product, values)` rejects unsafe values (empty, `.`, `..`, `/`, `\`, NUL, CR/LF, traversal components) without accessing the filesystem. Globs (`path_expression="glob"`) require `path_kind="file-set"`, a safe owned literal parent root, forbid `**`, root-level patterns, `..`, and malformed brackets, remain unexpanded in cleanup plans, and never inspect live trees.
+
+### 2. Ownership Compatibility Matrix
+
+F-09A enforces a closed 7-class ownership matrix (with legacy `pipeline-published` removed):
+
+| Ownership Category | Allowed `publication_class` | Allowed `cleanup_scope` | Meaning & Cleanability |
+|---|---|---|---|
+| `pipeline-owned` | `final`, `auxiliary`, `metadata` | `stage-only`, `stage-and-descendants`, `shared`, `never` | Stage analytical outputs, workdirs, and manifests inside `OUTDIR` (cleanable by stage/F-08 descendant rules unless `shared` or `never`) |
+| `pipeline-temporary` | `temporary` | `stage-only`, `never` | Scratch and temporary files (e.g., `.pipeline_tmp`, reassembly concatenated reads); cannot be `checkpoint_relevant` |
+| `checkpoint-metadata` | `metadata` | `stage-only`, `stage-and-descendants`, `shared`, `never` | Per-stage `.checkpoints/<stage>.done` and `.checkpoints/<stage>.config` markers |
+| `log-status` | `auxiliary`, `metadata` | `never` | Global pipeline telemetry (`logs/*`, `resume_plan.tsv`, `run_status.tsv`, `.metanexus-run.lock`), owned at `pipeline` scope |
+| `external-cache` | `auxiliary`, `metadata` | `never` | Materialized F-06 external bin cache under `00_inputs/external_bins*` |
+| `user-input` | `auxiliary` | `never` | External user inputs/manifests |
+| `database-container` | `auxiliary` | `never` | Reference databases and containers |
+
+### 3. Path Safety and Symlink Isolation
+
+- **Component-Wise Containment**: `path_is_inside_outdir` evaluates normalized path components rather than string prefixes so `/tmp/out/stage` is inside `/tmp/out` while `/tmp/outside` and `/tmp/out-evil` are rejected.
+- **Forbidden Paths & Expression Safety**: Declared registry paths reject traversal (`..`), empty/`"."`, absolute paths, `.git`, NUL bytes, and line breaks. `path_expression="literal"` forbids placeholders (`<`/`>`) and glob wildcards (`*`, `?`) while permitting safe spaces, Unicode, brackets, and leading hyphens; `path_expression="template"` forbids glob characters and validates closed per-product placeholders; `path_expression="glob"` enforces `path_kind="file-set"` with an owned literal parent directory.
+- **Symlink Object Semantics**: `canonical_output_path` blocks parent-directory symlink escapes out of `OUTDIR`, whereas leaf symlinks (such as MetaBinner `assembly.fa` or normalized binner links in `final_bins`) own only the link object (`path_kind="symlink"`). External targets are never owned or emitted as cleanup candidates.
+- **Conflict Prevention**: Exclusive path collisions, unlinked cross-scope containment, mixed shared/exclusive paths, cross-stage checkpoint ownership, contradictory ownership/publication/cleanup combinations, and stage ownership of global logs trigger internal validation error `3`.
+
+### 4. Checkpoint Metadata Separation and Bounded Hybrid Parity
+
+- Every checkpointable stage explicitly declares `.checkpoints/<stage>.done` (`checkpoint-done-marker`) and `.checkpoints/<stage>.config` (`checkpoint-config-manifest`) as `ownership="checkpoint-metadata"`.
+- Required and checkpoint-relevant products must bind to a closed validator in `AUTHORITATIVE_VALIDATOR_REGISTRY` compatible with their `path_kind` (`validator="none"` is restricted to auxiliary, non-checkpoint products).
+- `validate_bash_output_parity` enforces bounded static parity (joining backslash continuations, multiline quoted strings, and heredocs, stripping comments safely, resolving closed variable mappings, and never sourcing or executing the pipeline) across `step_*`, `mark_done`, `stage_primary_output`, `clean_stage_outputs`, `validate_step_products`, `checkpoint_config_manifest`, `stage_materialization_plan`, binner helpers, and AST analysis of [`scripts/generate_pipeline_summaries.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/generate_pipeline_summaries.py).
+- Dynamic tool-internal directory trees and helper writes are governed strictly by the closed `F09A_DYNAMIC_OUTPUT_ALLOWLIST` (`stage_id`, `construct`, `expected_product_ids`, `reason`, `verification_method`); silent expansion fails validation and tests with exit code `3`.
+
+### 5. Empty Policies and Unresolved Allowlist
+
+- Every product with `publication_class="final"` must declare an explicit `empty_policy` (`nonempty-required`, `empty-valid`, `complete-empty-marker-required`, or explicitly allowlisted `unresolved`).
+- Any `empty_policy="unresolved"` entry must appear in the sorted `F09A_UNRESOLVED_EMPTY_POLICIES` allowlist (currently covering the three binner `final_bins` collections, `06_refinement_refined_bins`, and `09_filter_mags_retained_fastas` as F-09D follow-ups); silent expansion fails validation and tests with exit code `3`.
+
+### 6. Read-Only Cleanup Candidate Planning
+
+- `plan_cleanup_candidates(stage_id, include_descendants)` traverses the authoritative F-08 dependency graph, product ownership, `cleanup_scope`, and `.done`/`.config` metadata purely in memory without inspecting or modifying the filesystem.
+- Invalidating a branch preserves independent branches (for example, invalidating `05a_vamb` preserves `05b_metabinner` and `05c_comebin`; invalidating `10_gtdbtk` preserves upstream and independent branches; invalidating `06_refinement` cascades to `07_reassembly`, `08_checkm2`, `09_filter_mags`, `10_gtdbtk`, `11_coverm`, `12b_mag_summary`, and `12c_run_overview`).
+- Protected scopes (`user-input`, `database-container`, `log-status`, `external-cache`) and `cleanup_scope="shared"` or `never` entries are excluded from cleanup candidates. Glob patterns (such as `09_mags/*.fa`) are returned literally without expansion, and symlink candidates name only the link path.
+
+### 7. Inspection CLI Commands and Zero-Write Linting
+
+All inspection commands run without `OUTDIR`, perform zero filesystem writes, produce deterministic JSON without timestamps, exit `2` on invalid CLI arguments, and exit `3` (with empty stdout) on internal registry errors:
+
+```bash
+# Inspect full schema, 16 stages, 143 products, and F09A allowlists
+python3 scripts/execution_plan.py output-registry --format json
+
+# Preview read-only cleanup candidates if 05a_vamb is invalidated with F-08 descendants
+python3 scripts/execution_plan.py output-registry \
+  --cleanup-from 05a_vamb \
+  --include-descendants \
+  --format json
+
+# Run focused F-09A test suite and zero-write lint check (uses PYTHONDONTWRITEBYTECODE=1 + AST compile)
+make test-f09a
+make lint
+```
+
+---
+
+## Isolated Staging, Recoverable Publication, & Checkpoint Ordering (F-09B)
+
+MetaNexus implements isolated staging, membership freezing, pre-publication staged validation, recoverable per-unit publication, post-publication verification, and strict checkpoint ordering across all 16 stages, derived directly from the single canonical F-09A output registry (`AUTHORITATIVE_OUTPUT_REGISTRY` in [`scripts/execution_plan.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/execution_plan.py)) and executed through one auditable filesystem publication module ([`scripts/output_publication.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/output_publication.py)).
+
+> **F-09B Scope Boundary**: F-09B governs isolated staging, staged validation, per-unit atomic publication, post-publication verification, read-only recovery inspection, safe same-run recovery, and checkpoint ordering. It does **not** implement F-09C executable cleanup (`--force-stage` / `--restart-from` cleanup execution) or F-09D persistent run-product inventories and empty-result markers.
+
+### 1. Per-Unit Atomicity & Multi-Unit Boundary
+
+Publication units use a closed four-value model derived directly from F-09A:
+
+- **`single-file`**: one staged regular file becomes visible at one final file path through one same-filesystem `rename` (for example, `02_megahit` publishing `02_assembly/final.contigs.fa`, and individual summary/depth units).
+- **`directory-root`**: one exclusive staged directory root becomes visible at one final directory root through one same-filesystem `rename` (`05a_vamb`, `05b_metabinner`, `05c_comebin`, `06_refinement`, `07_reassembly`, `08_checkm2`, `10_gtdbtk`).
+- **`rooted-file-set`**: members inside the exclusive staging root are frozen in canonical lexical order, validated, and then published through one same-filesystem `rename` of the exclusive root (`01_fastp`, `03_kraken2`, `04_mapping`'s `04_mapping/` unit, `09_filter_mags`, `11_coverm`). Glob patterns (such as `09_mags/*.fa`) are never published as glob expressions.
+- **`multi-unit-stage`**: stages spanning multiple destination roots (`04_mapping`, `12a_taxonomy_summary`, `12b_mag_summary`, `12c_run_overview`) publish each unit locally atomically via one rename, **do not claim global multi-root transaction atomicity** (`globally_atomic=false`, `atomicity_boundary="per-unit"`), write checkpoints only after **all** units verify, and enter `recovery-required` on partial publication.
+
+Shared infrastructure roots (`05_binning/`, `12_summary/`, `.checkpoints/`) are **never** published exclusively for a single stage. Pipeline temporaries (`02_assembly/megahit_raw`, `05_binning/metabinner/synced_kmer_no_header.csv`, `05_binning/comebin/external_bams`, `06_refinement/work_files`, `07_reassembly/work_files`, `10_gtdbtk/tmp`) are staged under `.tmp/` and never published as final outputs.
+
+### 2. Staging and Private Backup Layout
+
+```text
+${OUTDIR}/.staging/<run_id>/<stage_id>/<unit_id>/        # Exclusive per-run/stage/unit staging
+${OUTDIR}/.staging/<run_id>/<stage_id>/.tmp/             # Staged temporaries (never published)
+${OUTDIR}/.staging/<run_id>/<stage_id>/publication-state.json  # Transient publication intent
+${OUTDIR}/.staging/<run_id>/<stage_id>/.backup/<unit_id> # Private backup during replacement
+```
+
+- `run_id` is strictly validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; traversal, control characters, path separators, unknown stages, the synthetic `pipeline` scope, external symlinks, and paths outside `OUTDIR` are rejected.
+- Pre-existing non-empty staging directories are never reused, and another run's staging or backup is never adopted or deleted.
+
+### 3. Publication Intent & Closed State Machine
+
+Before the first rename occurs, MetaNexus atomically persists `publication-state.json` (`write temp -> fsync -> rename -> fsync parent`) recording `schema_version`, MetaNexus `0.3.2` (`development`) identity, `run_id`, `stage_id`, closed `state`, `units` (including `staged_fingerprint`, `previous_fingerprint`, `frozen_membership`, and `publication_status`), and a monotonically ordered `operation_sequence`. `publication-state.json` is transient recovery metadata, not a persistent F-09D inventory.
+
+Closed states: `not-prepared`, `prepared`, `executing`, `staged`, `validated`, `publishing`, `published`, `verified`, `checkpoint-configured`, `checkpointed`, `failed`, `recovery-required`. Unknown states or invalid transitions fail with internal exit code `3`.
+
+### 4. Membership Freeze, Staged Validation, & Unresolved-Empty Fail-Closed
+
+- **Frozen Membership**: After execution into staging, every member records `(relative_path, type, size, fingerprint)` in canonical lexical order using `lstat` and `O_NOFOLLOW` (without following symlink targets). Absolute/escaping paths, unresolved templates, globs, duplicates, external symlinks, and undeclared or temporary members are rejected. Any add/remove/replace/fingerprint drift after freezing prevents publication.
+- **Staged Validation**: Before any rename, F-09A contractual validators run read-only against staged paths (validators never write final paths). Failure publishes nothing, preserves previous final outputs and checkpoints untouched, and returns `failed-before-publication`.
+- **Unresolved-Empty Fail-Closed**: For the five F-09D unresolved empty-policy products (`05a_vamb_final_bins`, `05b_metabinner_final_bins`, `05c_comebin_final_bins`, `06_refinement_refined_bins`, `09_filter_mags_retained_fastas`), an empty staged result fails closed with zero publication and zero checkpointing.
+
+### 5. Same-Filesystem Requirement, Symlink Safety, & Ownership Revalidation
+
+- **No Cross-Filesystem Copy Fallback**: Device identity (`st_dev`) of staging and final parents is verified prior to publication; cross-device mismatches or `EXDEV` fail closed without copying (`shutil.move`, copy-and-delete, and `rsync` are prohibited).
+- **Symlink Isolation**: External symlinks in staging/final/backup/checkpoint parents or within staged trees, backup symlinks, symlinked staging roots, leaf final symlinks, and post-validation symlink drift are rejected without following external targets.
+- **Continuous F-06 Ownership Revalidation**: The exclusive F-06 run lock (`${OUTDIR}/.metanexus-run.lock`) is revalidated before staging, before validation, before each rename, before `.config`, before `.done`, and before backup removal.
+
+### 6. Checkpoint Ordering & Recovery States
+
+Strict end-to-end publication and checkpoint order:
+
+```text
+validate staged -> publish all units -> fsync final parents -> verify all units
+  -> atomically publish .config -> fsync .checkpoints
+  -> atomically publish .done   -> fsync .checkpoints
+  -> revalidate ownership -> remove private backup
+```
+
+- `.done` is always last; `.done` without `.config` and `.config` without valid published outputs are classified as `invalid-state` and prohibited from reuse.
+- Read-only recovery inspection (`scripts/output_publication.py inspect` / `scripts/execution_plan.py publication-plan --inspect`) classifies every residual state without writing to disk: `clean`, `staging-residual`, `backup-only`, `published-unverified`, `verified-no-config`, `config-no-done`, `checkpointed-backup-residual`, `recovery-required`, `invalid-state`.
+- Automatic recovery is permitted only for the same `run_id`/`stage_id`/`unit_id` when intent, F-06 ownership, fingerprints, destination state, and same-filesystem safety are all proven; ambiguous backups are never automatically deleted.
+
+### 7. Read-Only Publication Planning CLI
+
+All planning and recovery-inspection commands perform zero filesystem writes (`writes_performed=false`), never create staging/backup/checkpoints/locks/logs/outputs/bytecode, exit `2` on public argument errors, and exit `3` (with empty stdout) on internal contract violations:
+
+```bash
+# Inspect read-only F-09B publication plan for a single stage or all 16 stages
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/execution_plan.py publication-plan \
+  --stage 04_mapping --run-id run_preview_01 --format json
+
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/execution_plan.py publication-plan \
+  --all-stages --run-id run_preview_01 --format json
+
+# Read-only recovery inspection on an existing OUTDIR
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/output_publication.py inspect \
+  --outdir ./metagenomics_out --stage 04_mapping --run-id run_preview_01
+
+# Run focused F-09B test suite
+PYTHONDONTWRITEBYTECODE=1 make test-f09b
+```
+
+---
+
+## Ownership-Aware Executable Cleanup & Safe Restart (F-09C)
+
+MetaNexus implements ownership-aware executable cleanup and safe restart (`CLEANUP_SCHEMA_VERSION = "f09c-cleanup-v1"`) in [`scripts/output_cleanup.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/output_cleanup.py), keeping [`scripts/execution_plan.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/execution_plan.py) (F-08 stage graph and F-09A output registry), [`scripts/output_publication.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/output_publication.py) (F-06 run ownership and F-09B publication/recovery authority) as the single authoritative sources of truth.
+
+> **F-09C / F-09D Scope Boundary**: F-09C governs ownership-aware executable stage/closure cleanup, audit evidence persistence under `.cleanup/`, checkpoint invalidation ordering, and safe `--restart-from` gating. It does **not** implement F-09D persistent run-product inventories, valid-empty markers, or deferred empty-policy resolution, and it does **not** perform speculative F-09B publication recovery.
+
+### 1. Execution Mode vs Cleanup Mode
+
+F-09C uses two independent closed enums without a separate `include_descendants` flag or arbitrary path arguments:
+
+- **Execution Mode (`execution_mode`)**:
+  - `plan`: Strictly read-only (`writes_performed=false`). Inspects existing lock state read-only without creating, truncating, or locking `.metanexus-run.lock`, creates no `.cleanup` or `OUTDIR` directories, and performs zero deletions. Plan zero-write semantics guarantee no file or directory creation/deletion and no content, mode, `mtime`, or `ctime` changes (`atime` may change on underlying filesystems during read-only SHA-256 fingerprint inspection).
+  - `execute`: Acquires and revalidates F-06 run ownership, persists cleanup intent and the canonical manifest, executes immutable manifest operations in two phases, and persists the final cleanup result.
+- **Cleanup Mode (`cleanup_mode`)**:
+  - `stage-only`: Targets only the requested productive stage (never includes descendants).
+  - `stage-and-descendants`: Targets the requested stage and its exact F-08 transitive descendant closure.
+  - `restart-preparation`: Used by `--restart-from <stage>`; targets the requested stage and its F-08 descendant closure and gates stage execution strictly on `COMPLETE`.
+
+Each cleanup request records `run_id`, `execution_mode`, `cleanup_mode`, `requested_stage`, `reason`, `expected_graph_fingerprint`, `expected_registry_fingerprint`, and `expected_publication_generation`. Unknown user-provided stages or enums exit with code `2`; unknown stages or enums inside accepted manifests, registries, or internal state exit with code `3` and empty stdout.
+
+### 2. Private Run-Owned `.cleanup` Evidence Root
+
+`.cleanup` is registered in `AUTHORITATIVE_OUTPUT_REGISTRY` (`pipeline_cleanup_root_dir`) at `pipeline` scope with `ownership="log-status"` and `cleanup_scope="never"`. In `execute` mode, audit evidence is persisted atomically (`temp -> fsync -> rename -> fsync parent`) under:
+
+```text
+${OUTDIR}/.cleanup/<run_id>/<cleanup_id>/
+├── cleanup-intent.json
+├── cleanup-manifest.json
+└── cleanup-result.json
+```
+
+Evidence is preserved across `BLOCKED`, `FAILED`, `FAILED_PARTIAL`, `RECOVERY_REQUIRED`, and `COMPLETE`, is excluded from stage cleanup candidates, and rejects foreign-run access.
+
+- **Exclusive `cleanup_id` Creation & Collision Rules**: Each `${OUTDIR}/.cleanup/<run_id>/<cleanup_id>/` directory is created exclusively (`os.mkdir(..., dir_fd=...)`). Reusing an existing explicit user `cleanup_id` fails closed with exit code `2` (`ExecutionPlanValidationError`); a generated `cleanup_id` collision fails closed with exit code `3` (`ExecutionPlanInternalError`), leaving prior evidence byte-identical.
+- **Live-Ownership Binding & Same-UID Security Model**: `cleanup-intent.json`, `cleanup-manifest.json`, and `cleanup-result.json` are bound to `run_id`, `cleanup_id`, `manifest_sha256`, `lock_st_dev`, `lock_st_ino`, `owner_pid`, `registry_fingerprint`, `graph_fingerprint`, and `publication_generation` (`PUBLICATION_GENERATION_SCHEMA_VERSION = "1"`, format `gen_<run_id>_<16-lower-hex>`, integrated across `publication-state.json` and `.checkpoints/<stage>.config` with no `_init` placeholders). Every state update verifies identity, manifest hash, live ownership binding, and allowed state transition (`intent-persisted -> executing -> COMPLETE | FAILED | FAILED_PARTIAL`). Rewriting `run_id` and recomputing hashes cannot bypass live F-06 lock ownership (`lock_st_dev`, `lock_st_ino`, `owner_pid`) or F-09B generation authority. Evidence integrity relies on the POSIX same-UID ownership model rather than cryptographic authentication against a compromised same-UID actor.
+
+### 3. Canonical Immutable Manifest, Hash, & Frozen-Membership Authority
+
+- **Canonical Manifest & `manifest_sha256`**: Before any deletion, Phase 1 expands owned directory trees and file sets into explicit entries (`operation_id`, `product_id`, `stage_id`, `relative_path`, `authorized_root`, `ownership`, `cleanup_scope`, `expected_type`, `expected_fingerprint`, `expected_symlink_target`, `expected_link_count`, `publication_generation`, `operation`, `reason`), serializes canonical JSON, computes `manifest_sha256`, atomically persists `cleanup-manifest.json`, and reverifies `manifest_sha256` immediately before Phase 2 and before every operation.
+- **Closed Operations**: Executable operations are strictly limited to `unlink-file`, `unlink-symlink`, `remove-empty-directory`, `remove-checkpoint`, `remove-staging-unit`, and `remove-backup-unit` (plus non-executable planning results `preserve` and `block`). `remove-owned-tree`, `rm -rf`, `shutil.rmtree`, `find -delete`, and wildcard deletions are forbidden.
+- **F-09B Frozen-Membership Authority**: For registered file sets, destructive membership authority derives from the matching F-09B frozen membership for the publication generation (otherwise `BLOCKED` or `RECOVERY_REQUIRED`). Live `lstat`-based enumeration is used only to compare against frozen membership, detect added/missing/modified/type-changed/unregistered members (which cause `BLOCKED`), and confirm disk state matches the manifest.
+
+### 4. Protected Roots & F-09B Recovery Boundary
+
+- **Protected Paths**: `00_inputs/`, `db/`, `containers/`, `Prueba/`, external caches, global logs (`logs/`, `resume_plan.tsv`, `run_status.tsv`), `.metanexus-run.lock`, `.cleanup/`, foreign-run staging, foreign-run backups, foreign cleanup evidence, external symlink targets, repository source files, and shared roots (`OUTDIR/`, `OUTDIR/.staging/`, `OUTDIR/.checkpoints/`, `05_binning/`, `12_summary/`) are never deleted. Protected paths in `preserve` entries are valid; any protected path in an executable delete candidate blocks the entire request (`BLOCKED`, `operations_applied=[]`) before Phase 2.
+- **F-09B Recovery Gate**: F-09B publication state is inspected read-only:
+  - `clean`: Ordinary cleanup permitted.
+  - `staging-residual`: Matching owner/generation may remove only the explicitly authorized residual staging unit (`remove-staging-unit`).
+  - `checkpointed-backup-residual`: Matching owner may remove the private backup (`remove-backup-unit`) only after complete final/checkpoint verification.
+  - `backup-only`, `published-unverified`, `verified-no-config`, `config-no-done`, `recovery-required`: Return `RECOVERY_REQUIRED` with zero deletions.
+  - `invalid-state`: Exits with internal error `3` and empty stdout.
+
+### 5. Two-Phase Execution, F-06 Ownership, Result Taxonomy, & Checkpoint Ordering
+
+- **F-06 Ownership Revalidation & Single Deletion Authority**: Reuses the exclusive F-06 lock (`${OUTDIR}/.metanexus-run.lock`), requiring both mandatory `run_id` and integer `pid` metadata (failing closed on missing or mismatched values, closed or replaced lock descriptors, symlinked/non-regular lock files, or lost `flock`), and revalidates ownership at six mandatory points: (1) before manifest generation, (2) before preflight, (3) before cleanup intent persistence, (4) immediately before Phase 2, (5) immediately before every destructive operation, and (6) before declaring `COMPLETE`. All deletion of outputs, checkpoints, staging, backups, or restart products in `run_metagenomics_pipeline.sh` (including `invalidate_checkpoint`, `prepare_stage_execution`, and `clean_stage_outputs`) routes exclusively through `output_cleanup.py`.
+- **Two-Phase Execution & Result Taxonomy**:
+  - `PLANNED`: Read-only plan mode, zero deletions.
+  - `BLOCKED`: Phase-1 conflict or Phase-1 ownership failure (`operations_applied=[]`, `is_partial=false`).
+  - `FAILED`: Phase-2 failure or drift before any completed operation (`operations_applied=[]`, `is_partial=false`).
+  - `FAILED_PARTIAL`: Phase-2 failure after one or more completed operations (`operations_applied=[...]`, `is_partial=true`).
+  - `RECOVERY_REQUIRED`: Publication or cleanup state prevents safe execution (`operations_applied=[]`, `is_partial=false`).
+  - `COMPLETE`: Every executable operation completed, parent directories fsynced, and post-cleanup absence verified.
+- **Checkpoint Invalidation & Final States**:
+  - Required execution order: `persist intent & manifest -> remove .done -> fsync .checkpoints -> remove owned products (children before parents) -> fsync parents -> verify product cleanup -> remove .config -> fsync .checkpoints -> persist COMPLETE -> fsync evidence parent`.
+  - `.done` removal counts as an applied operation (`operations_applied`); any subsequent failure yields `FAILED_PARTIAL` with `.done` absent (preventing false reuse) and `.config` preserved as diagnostic metadata. `COMPLETE` leaves affected `.done`, owned products, and `.config` absent while preserving `.checkpoints/` and unaffected stage checkpoints.
+
+### 6. Idempotence, Crash Reconciliation, Empty Closures, Safe Restart, & `dir_fd` Containment
+
+- **Evidence-Based Idempotence, Crash Reconciliation, & Empty Closures**:
+  - Repeat cleanup with matching `.cleanup/<run_id>/<cleanup_id>/` `COMPLETE` evidence, identical `manifest_sha256`, matching live ownership, and all expected objects still absent returns `COMPLETE` (`idempotent=true`, `reconciled=false`, `operations_applied=[]`).
+  - If a prior cleanup attempt crashed after physical completion of all manifest operations (`after-config`, `after-last-operation`, `before-complete-result`, `during-complete-result-fsync`) before `COMPLETE` result persistence, a retry by the live owner reconciles to `COMPLETE` (`reconciled=true`, `idempotent=false`, `operations_applied=[]`) only after proving matching intent and canonical manifest, valid `manifest_sha256`, matching live ownership, valid partial records, expected final absence of all manifest targets and checkpoints, and zero recreated products, foreign evidence, or F-09B ambiguity.
+  - An unambiguous clean empty closure (valid closure + no owned products/checkpoints + no incomplete cleanup + no F-09B ambiguity + no foreign staging/backup + valid ownership) returns `COMPLETE` (`idempotent=true`, `reconciled=false`, `operations_applied=[]`). Ambiguous absence without matching `COMPLETE` evidence never infers success and remains `RECOVERY_REQUIRED`.
+- **Safe Restart (`--restart-from`)**: Uses `cleanup_mode="restart-preparation"` and starts stage execution strictly after `COMPLETE` (never after `BLOCKED`, `FAILED`, `FAILED_PARTIAL`, or `RECOVERY_REQUIRED`), preserving upstream valid products and independent branches (`05b_metabinner`, `05c_comebin`, `03_kraken2`, `11_coverm` when independent, `12a_taxonomy_summary`, `05_binning/`, `12_summary/`).
+- **Descriptor-Anchored (`dir_fd`) Deletion, Literal Member Names, & Special-File Safety**: Every destructive operation opens trusted `OUTDIR` with `os.open(outdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)`, walks each parent directory step-by-step via `os.open(component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=parent_fd)` with `os.fstat` verification and Phase-1 `(st_dev, st_ino)` pinning, revalidates the leaf via `os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)`, and executes `os.unlink(leaf, dir_fd=parent_fd)` or `os.rmdir(leaf, dir_fd=parent_fd)` without re-resolving absolute paths. Validated frozen member filenames containing literal `[ ] < > { }`, spaces, Unicode, and leading hyphens (e.g., `sample[1].fa`, `sample<1>.fa`, `sample{1}.fa`, `muestra ñ.fa`, `-leading.fa`) are supported while unresolved declarative glob/placeholder syntax, NUL, `/`, `\`, `.`, `..`, control characters, external symlink targets, hard-link anomalies (`st_nlink > 1`), mount points, device changes, and special files (FIFOs, sockets, block/character devices) fail closed.
+
+```bash
+# Preview read-only F-09C cleanup plan (zero writes)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/output_cleanup.py plan \
+  --outdir ./metagenomics_out --stage 05a_vamb --run-id run_preview_01 \
+  --cleanup-mode stage-and-descendants
+
+# Run focused F-09C test suite
+PYTHONDONTWRITEBYTECODE=1 make test-f09c
+```
+
+---
+
+## Empty-Result Policies, Markers, & Applicability Propagation (F-09D)
+
+MetaNexus resolves all five empty-result policies previously deferred from F-09A directly inside the single canonical output registry (`AUTHORITATIVE_OUTPUT_REGISTRY` in [`scripts/execution_plan.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/execution_plan.py)), eliminating every `empty_policy="unresolved"` entry without creating a second product, policy, graph, or cleanup registry.
+
+### 1. Resolved Scientific Policies
+
+| Product ID | Stage ID | Zero-Result Outcome(s) | Allowed Reason Code(s) | Canonical Empty Validator | Downstream Effect |
+|---|---|---|---|---|---|
+| `05a_vamb_final_bins` | `05a_vamb` | `VALID_EMPTY` | `NO_VAMB_BIN_SELECTED` | `validate_vamb_empty_result` | `propagate-binner-outcome` |
+| `05b_metabinner_final_bins` | `05b_metabinner` | `VALID_EMPTY` | `NO_METABINNER_BIN_SELECTED` | `validate_metabinner_empty_result` | `propagate-binner-outcome` |
+| `05c_comebin_final_bins` | `05c_comebin` | `VALID_EMPTY` | `NO_COMEBIN_BIN_SELECTED` | `validate_comebin_empty_result` | `propagate-binner-outcome` |
+| `06_refinement_refined_bins` | `06_refinement` | `VALID_EMPTY`, `NOT_APPLICABLE` | `NO_REFINED_BIN_SELECTED`, `NO_UPSTREAM_BINS` | `validate_refinement_empty_result` | `skip-mag-descendants-on-empty` |
+| `09_filter_mags_retained_fastas` | `09_filter_mags` | `VALID_EMPTY` | `NO_MAG_PASSED_FILTERS` | `validate_filter_mags_empty_result` | `skip-retained-mag-descendants-on-empty` |
+
+### 2. Closed Outcome Taxonomy & Reason Codes
+
+- **Closed Outcomes (`EMPTY_RESULT_OUTCOMES`)**: `NONEMPTY_SUCCESS`, `VALID_EMPTY`, `NOT_APPLICABLE`, `SCIENTIFIC_FAILURE`, `INVALID_EMPTY`, `TOOL_FAILURE`, `VALIDATION_FAILURE`.
+- **Closed Reason Codes (`EMPTY_RESULT_REASON_CODES`)**:
+  - Executed-empty (`VALID_EMPTY`): `NO_VAMB_BIN_SELECTED`, `NO_METABINNER_BIN_SELECTED`, `NO_COMEBIN_BIN_SELECTED`, `NO_REFINED_BIN_SELECTED`, `NO_MAG_PASSED_FILTERS`.
+  - Skipped (`NOT_APPLICABLE`): `NO_UPSTREAM_BINS`, `NO_RETAINED_MAGS`, `UPSTREAM_VALID_EMPTY`, `STAGE_NOT_APPLICABLE`.
+  - Generic values (`EMPTY`, `NONE`, free text) or incompatible `(stage_id, product_id, outcome, reason_code)` combinations fail closed.
+- **No Inference from Absence**: An absent directory or empty glob never implies success; tool failure (`tool_exit_code != 0`) can never become `VALID_EMPTY`.
+
+### 3. Empty-Result Marker Schema (`metanexus.empty-result.v1`)
+
+Each `VALID_EMPTY` or `NOT_APPLICABLE` stage outcome publishes one deterministic JSON marker strictly inside the stage's exclusive publication root: `<stage-root>/.metanexus-empty-result.json` (never inside `.checkpoints/`, `logs/`, `.staging/`, or shared parent roots such as `05_binning/` or `12_summary/`).
+
+- **Required closed fields**: `schema_version`, `pipeline_name`, `pipeline_version`, `pipeline_release_status`, `run_id`, `stage_id`, `product_id`, `outcome`, `reason_code`, `member_count` (`0`), `candidate_count`, `rejected_count` (`member_count + rejected_count == candidate_count`), `policy_id`, `registry_fingerprint`, `configuration_fingerprint`, `publication_generation`, and structured stage-specific `evidence` (with `executed`, `tool_exit_code`, relative contained paths, and SHA-256 digests of supporting scientific artifacts; timestamps are prohibited).
+- **Stage-Specific Scientific Evidence**:
+  - **VAMB (`05a_vamb`)**: `tool_exit_code == 0`, validated `vamb_abundance.tsv` (SHA-256 + contig/sample counts), `vamb_out/bins` and `final_bins` empty of residual FASTAs, `minfasta`/`min_contig_len` and `filter_config_fingerprint`.
+  - **MetaBinner (`05b_metabinner`)**: `tool_exit_code == 0`, validated `assembly_<min_contig_len>.fa`, `assembly_<min_contig_len>_kmer_4_f<min_contig_len>.csv`, synchronized `synced_contigs.fa`/`synced_coverage.tsv`/`synced_kmer.csv` with reconciled contig counts, and empty `metabinner_out/result_bins` & `final_bins`.
+  - **COMEBin (`05c_comebin`)**: `tool_exit_code == 0`, BAM input count & fingerprint, assembly contig count, and empty `comebin_res/comebin_res_bins` & `final_bins`.
+  - **Refinement (`06_refinement`)**: `VALID_EMPTY` (`NO_REFINED_BIN_SELECTED`) requires at least one nonempty upstream binner, validated header-only `metawrap_<completeness>_<contamination>_bins.stats`, and empty refined bins directory; `NOT_APPLICABLE` (`NO_UPSTREAM_BINS`) requires verified `VALID_EMPTY` markers for every selected upstream binner.
+  - **Filter MAGs (`09_filter_mags`)**: `tool_exit_code == 0`, validated `08_checkm2/quality_report.tsv` and 9-column `09_mags/mag_filter_manifest.tsv` where every evaluated candidate fails thresholds (`retained=false`, empty `output_path`), reconciled `rejected_reasons_summary`, and zero `.fa` files in `09_mags/`.
+
+### 4. Applicability Propagation, F-09B/F-09C Integration, & Legacy Handling
+
+- **F-08 Graph Propagation (`propagate_empty_result_applicability`)**:
+  - If at least one selected binner succeeds non-emptily, `06_refinement` and downstream MAG stages remain `RUN`/`REUSE`.
+  - If all selected binners are `VALID_EMPTY`, `06_refinement` through `11_coverm` and `12b_mag_summary` become `NOT_APPLICABLE` (`NO_UPSTREAM_BINS`), while `03_kraken2`, `12a_taxonomy_summary`, and `12c_run_overview` remain active.
+  - If `06_refinement` executes `VALID_EMPTY`, `07_reassembly` through `12b_mag_summary` become `NOT_APPLICABLE` (`UPSTREAM_VALID_EMPTY`).
+  - If `09_filter_mags` executes `VALID_EMPTY` (`NO_MAG_PASSED_FILTERS`), `10_gtdbtk` and `11_coverm` become `NOT_APPLICABLE` (`NO_RETAINED_MAGS`), while `12b_mag_summary` and `12c_run_overview` still execute to report zero retained MAGs and empty stage outcomes.
+  - Any `INVALID_EMPTY`, `TOOL_FAILURE`, `VALIDATION_FAILURE`, or `SCIENTIFIC_FAILURE` blocks all F-08 descendants without blocking independent branches.
+- **F-09B Publication & Checkpoint Reuse**: Markers are staged inside `OUTDIR/.staging/<run_id>/<stage_id>/`, validated against on-disk scientific evidence (forbidding coexistence with nonempty output members), assigned a deterministic circularity-free `publication_generation`, published atomically, and recorded in `.checkpoints/<stage>.config` (`f09d_*` keys). Reuse (`validate_empty_stage_reuse`) requires matching marker, SHA-256 fingerprint, publication generation, registry fingerprint, configuration fingerprint, and F-09B frozen membership.
+- **F-09C Cleanup & Safe Restart**: Phase-1 cleanup manifests enumerate `.metanexus-empty-result.json` as an explicit `unlink-file` entry (blocking on foreign-run markers) and Phase-2 deletes `.done` -> marker/products -> `.config` via descriptor-anchored (`dir_fd`) operations. `--restart-from` cleanly invalidates downstream `NOT_APPLICABLE` markers and checkpoints.
+- **Legacy Compatibility**: Pre-F-09D empty directories with `.done`/`.config` but no `.metanexus-empty-result.json` fail closed (`INVALID_EMPTY` / `BLOCKED`) and require explicit `--force-stage` or `--restart-from`.
+- **Zero-Write Plan & Inspection**: `scripts/execution_plan.py empty-policy-inspect` and `scripts/output_publication.py validate-empty-reuse` operate strictly read-only (`writes_performed=false`).
+
+```bash
+# Inspect F-09D empty-result policy, on-disk marker, and descendant applicability (zero writes)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/execution_plan.py empty-policy-inspect \
+  --stage 09_filter_mags --outdir ./metagenomics_out
+
+# Validate empty-stage checkpoint reuse read-only
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/output_publication.py validate-empty-reuse \
+  --outdir ./metagenomics_out --stage 09_filter_mags
+
+# Run focused F-09D test suite
+PYTHONDONTWRITEBYTECODE=1 make test-f09d
+```
+
+---
+
+## Configuration File and Effective Settings (--config, --print-config)
+
+MetaNexus supports versioned JSON configuration files via `--config <file>` to define reproducible pipeline configurations, alongside `--print-config` to inspect effective settings and their provenance without executing analysis or creating `OUTDIR`.
+
+### 1. JSON Configuration Format
+
+Configuration files must adhere to schema version `"1"`. A complete example is provided at [`config/metanexus.example.json`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/config/metanexus.example.json).
+
+```json
+{
+  "schema_version": "1",
+  "description": "Example taxonomy-only configuration",
+  "profile": "taxonomy",
+  "settings": {
+    "engine": "apptainer",
+    "threads": "auto",
+    "memory": "auto",
+    "reads_dir": "data/reads",
+    "kraken2_db": "databases/kraken2",
+    "outdir": "results/taxonomy_run",
+    "run_fastp": true,
+    "run_kraken2": true,
+    "run_bracken": true
+  }
+}
+```
+
+#### Schema Rules
+- **`schema_version`** (required, string): Must equal `"1"`. Unversioned or differing schema versions are rejected immediately (exit code 2).
+- **`settings`** (required, object): Key-value map containing valid pipeline options matching canonical option names. Keys must be unique (duplicate keys are rejected with exit code 2).
+- **`profile`** (optional, string): Effective pipeline profile: `full`, `taxonomy`, `assembly`, or `custom`.
+- **`description`** (optional, string): Informational label documenting configuration intent.
+- **No unknown top-level keys**: Unknown top-level attributes are strictly rejected.
+- **Strict typing**: Values must match expected types (`boolean`, `integer`, `string`, `list of strings`). Values cannot be NaN, Infinity, null, or out of acceptable bounds.
+
+### 2. Normative Precedence Ladder
+
+MetaNexus enforces a single, authoritative 5-tier precedence ladder for setting values and a 3-tier hierarchy for profile selection:
+
+#### Profile Selector Precedence
+1. **Explicit CLI argument**: `--profile <name>`, `--taxonomy-only`, or `--assembly-only`.
+2. **Configuration file**: Top-level `"profile"` in the JSON configuration file.
+3. **Built-in default**: `"full"`.
+
+#### Settings Precedence (Per Setting)
+1. **Explicit CLI arguments**: Individual flags (e.g., `--threads 16`, `--no-fastp`) override all other sources. If repeated, the last occurrence wins.
+2. **Configuration file settings**: Options declared in the JSON `"settings"` object.
+3. **Supported environment variables**: Whitelisted closed set of 14 pipeline environment variables:
+   - `THREADS`, `MEMORY`, `OUTDIR`, `TMPDIR`, `ENGINE`
+   - `READS_DIR`, `CLEAN_READS_DIR`, `KRAKEN2_DB`, `CHECKM2_DB`, `GTDBTK_DATA_PATH`
+   - `MIN_COMPLETENESS`, `MAX_CONTAMINATION`, `COMEBIN_DEVICE`, `COMEBIN_SEED`
+4. **Profile defaults**: Baseline stage toggles and options determined by the effective profile selector.
+5. **Built-in script defaults**: Baseline defaults embedded within MetaNexus.
+
+### 3. Special TMPDIR Precedence Rules
+
+Temporary workspace resolution follows an explicit 4-tier precedence:
+1. `cli`: Explicit CLI `--tmpdir <dir>`.
+2. `config`: JSON configuration `"tmpdir"` in `settings`.
+3. `environment`: Host environment variable `TMPDIR`.
+4. `builtin-fallback`: Automatic default `${OUTDIR}/.tmp`.
+
+> [!IMPORTANT]
+> MetaNexus forbids placing temporary pipeline workspaces inside `OUTDIR` unless the provenance source is `builtin-fallback`. Any explicit configuration (from CLI, config file, or environment) pointing to a location inside `OUTDIR` is rejected during preflight with exit code 1.
+
+### 4. Config-Relative Path Resolution
+
+To ensure configuration portability across different host working directories:
+- Any relative path supplied in configuration `settings` (e.g., `reads_dir`, `kraken2_db`, `outdir`, `assembly_in`, `checkm2_db`, `gtdbtk_data_path`, `tmpdir`, `bam_dir`, `bam_manifest`, `jgi_depth_file`, `metabinner_scripts_dir`, `bins_dir`) is automatically resolved relative to the configuration file's parent directory (`os.path.dirname(os.path.abspath(config_path))`).
+- Relative paths supplied directly on the CLI resolve relative to the current working directory.
+
+### 5. Authority Split and Architecture
+
+- **Bash Authority**: Bash manages runtime execution, lifecycle, environment setup, and stage orchestration.
+- **Python Authority**: [`scripts/resolve_config.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/resolve_config.py) and [`scripts/config_schema.py`](file:///home/ricardoriveroscanessa/Escritorio/UACH/PhD/04-Otros/Scripts/Program/scripts/config_schema.py) handle schema parsing, strict type checking, duplicate detection, precedence merge, path resolution, and canonical serialization.
+- **No Eval / Source**: Bash parses configuration exclusively via Python standard library JSON parsing and receives variable assignments via safe null-delimited (`\0`) streams. Shell `eval`, `source`, and unquoted environment mutations are prohibited.
+
+### 6. Prohibited Configuration Keys
+
+Configuration files define persistent workflow parameters. Keys that control terminal inspection modes or pipeline execution boundaries are strictly prohibited within JSON `settings`:
+- **Terminal & inspection modes**: `help`, `version`, `versions`, `versions_all`, `versions_deep`, `versions_format`, `strict_versions`, `plan`, `plan_format`, `plan_details`, `strict_plan`, `print_config`, `print_config_format`
+- **Selective execution boundaries**: `force_stage`, `restart_from`
+- **Meta keys**: `config`, `schema_version`, `settings` (cannot appear inside `settings`)
+
+Attempting to include prohibited keys in configuration files results in preflight failure (exit code 2).
+
+### 7. Canonical Digest and Configuration Freeze
+
+- **Canonical Digest**: The resolver serializes effective settings into a sorted, normalized JSON structure (excluding terminal flags and metadata) and computes a deterministic SHA-256 digest (`effective_config_digest`).
+- **Configuration Freeze**: Bash snapshots the effective workflow configuration immediately after resolution. The immutable boundary is verified via `verify_effective_configuration_frozen` prior to planning (`collect_execution_plan`) and execution (`main`). Any post-freeze modification of workflow settings triggers an internal invariant failure (exit code 3).
+
+### 8. Inspection and Privacy Notice
+
+`--print-config` displays resolved configuration in aligned text or JSON format:
+```bash
+./run_metagenomics_pipeline.sh --config config/metanexus.example.json --print-config
+./run_metagenomics_pipeline.sh --config config/metanexus.example.json --print-config --print-config-format json
+```
+
+> [!CAUTION]
+> `--print-config` displays resolved local filesystem paths, active user directories, and system settings. Do not publish `--print-config` output in bug reports or public repositories without reviewing and redacting sensitive internal paths.
 
 ---
 
@@ -2144,6 +2799,14 @@ make test-all
 | `make lint` | Run all static analysis and linting checks (bash, shellcheck, defs, python) |
 | `make test-unit` | Run unit test suite (isolated schemas, models, functions) |
 | `make test-integration` | Run CLI integration test suite (argument parsing, plan/version CLI) |
+| `make test-checkpoint-cycle` | Run end-to-end execution, identity, and checkpoint reuse stub tests |
+| `make test-p0b` | Run focused P0-B execution, identity, container policy, and checkpoint cycle test suite |
+| `make test-f05` | Run focused F-05 and F-05B resource resolution, mode parity, and checkpoint reuse test suite |
+| `make test-f05b` | Run focused F-05B hard-limit, multi-candidate detection, and precedence test suite |
+| `make test-f09a` | Run focused F-09A declarative output-ownership registry and read-only cleanup planning test suite |
+| `make test-f09b` | Run focused F-09B isolated staging, staged validation, recoverable publication, and checkpoint ordering test suite |
+| `make test-f09c` | Run focused F-09C ownership-aware executable cleanup and safe restart test suite |
+| `make test-f09d` | Run focused F-09D empty-result policies, marker validation, and applicability propagation test suite |
 | `make test-containers` | Verify all 12 images and their principal commands |
 | `make test-smoke` | Run smoke test suite (end-to-end plan and dry-run with fixtures) |
 | `make test` | Run unit and integration test suites |
@@ -2153,6 +2816,9 @@ make test-all
 | `make test-disk-space` | Run Python unit test suite for structured disk space reporting |
 | `make test-inspect-versions` | Run Python unit and integration test suite for version inspector |
 | `make test-execution-plan` | Run Python unit and integration test suite for execution plan |
+| `make test-cli-stabilization` | Run CLI stabilization and baseline precedence unit tests |
+| `make test-config` | Run JSON configuration resolution, schema, and precedence unit tests |
+| `make test-output-directories` | Run on-demand output directory materialization unit and integration tests |
 | `make clean-tmp` | Remove local container build/cache files |
 | `make clean` | Remove generated `.sif` images and temporary files |
 

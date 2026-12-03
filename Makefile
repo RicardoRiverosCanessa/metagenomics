@@ -3,6 +3,7 @@
 # ==============================================================================
 
 APPTAINER   ?= $(shell command -v apptainer 2>/dev/null || command -v singularity 2>/dev/null)
+PYTHON      ?= python3
 BUILD_FLAGS ?= --fakeroot
 SIF_DIR     := ./containers
 DEF_DIR     := ./defs
@@ -40,9 +41,12 @@ BAM_DIR ?=
 BAM_MANIFEST ?=
 JGI_DEPTH_FILE ?=
 FORCE_STAGE ?=
+START_FROM ?=
+STOP_AFTER ?=
 RESTART_FROM ?=
 PIPELINE_TMPDIR ?=
 KEEP_TEMPORARY ?= false
+CONFIG ?=
 
 READ_INPUT_ARGS = $(if $(strip $(READS_DIR)),--reads-dir "$(READS_DIR)") \
                   $(if $(strip $(CLEAN_READS_DIR)),--clean-reads-dir "$(CLEAN_READS_DIR)")
@@ -83,6 +87,8 @@ VAMB_ARGS = $(if $(VAMB_BINSPLIT_SEPARATOR),\
              --vamb-binsplit-separator $(call shell_quote,$(VAMB_BINSPLIT_SEPARATOR)))
 comma := ,
 FORCE_STAGE_ARGS = $(foreach stage,$(subst $(comma), ,$(strip $(FORCE_STAGE))),--force-stage "$(stage)")
+START_FROM_ARGS = $(if $(strip $(START_FROM)),--start-from "$(START_FROM)")
+STOP_AFTER_ARGS = $(if $(strip $(STOP_AFTER)),--stop-after "$(STOP_AFTER)")
 RESTART_FROM_ARGS = $(if $(strip $(RESTART_FROM)),--restart-from "$(RESTART_FROM)")
 COMEBIN_ARGS = --comebin-device "$(COMEBIN_DEVICE)" \
                --comebin-seed "$(COMEBIN_SEED)"
@@ -91,21 +97,29 @@ MAG_FILTER_ARGS = --min-completeness $(call shell_quote,$(MIN_COMPLETENESS)) \
 TMPDIR_ARGS = $(if $(strip $(PIPELINE_TMPDIR)),--tmpdir "$(PIPELINE_TMPDIR)")
 KEEP_TEMPORARY_ARGS = $(if $(filter yes true 1,$(KEEP_TEMPORARY)),--keep-temporary) \
                       $(if $(filter no false 0,$(KEEP_TEMPORARY)),--no-keep-temporary)
+CONFIG_ARGS = $(if $(strip $(CONFIG)),--config "$(CONFIG)")
 
 # Redirect Apptainer/Singularity temp and cache dirs to local disk instead of /tmp RAM
 export APPTAINER_TMPDIR     := $(TMP_DIR)/tmp
 export APPTAINER_CACHEDIR   := $(TMP_DIR)/cache
 export SINGULARITY_TMPDIR   := $(TMP_DIR)/tmp
 export SINGULARITY_CACHEDIR := $(TMP_DIR)/cache
+export PYTHONDONTWRITEBYTECODE := 1
 
 # Clean Python helper to query the latest active tag from Quay.io JSON API
-GET_QUAY_TAG = python3 -c "import urllib.request, json, sys; u='https://quay.io/api/v1/repository/biocontainers/'+sys.argv[1]+'/tag/?limit=20&onlyActiveTags=true'; print(json.loads(urllib.request.urlopen(u).read())['tags'][0]['name'])"
+GET_QUAY_TAG = PYTHONDONTWRITEBYTECODE=1 python3 -B -c "import urllib.request, json, sys; u='https://quay.io/api/v1/repository/biocontainers/'+sys.argv[1]+'/tag/?limit=20&onlyActiveTags=true'; print(json.loads(urllib.request.urlopen(u).read())['tags'][0]['name'])"
 
 LOCAL_SIFS := $(SIF_DIR)/kraken2_bracken.sif $(SIF_DIR)/mapping_depth.sif $(SIF_DIR)/metabinner.sif $(SIF_DIR)/comebin.sif $(SIF_DIR)/vamb.sif
 REMOTE_SIFS := $(SIF_DIR)/fastp.sif $(SIF_DIR)/megahit.sif $(SIF_DIR)/metawrap.sif $(SIF_DIR)/checkm2.sif $(SIF_DIR)/gtdbtk.sif $(SIF_DIR)/coverm.sif $(SIF_DIR)/r_base.sif
 ALL_SIFS := $(LOCAL_SIFS) $(REMOTE_SIFS)
 
-.PHONY: all setup check-env pull-containers build-containers test-containers test-dry-run clean-tmp clean help
+.PHONY: all setup check-env pull-containers build-containers \
+        lint lint-bash lint-shellcheck lint-defs lint-python \
+        test test-unit test-integration test-container test-containers \
+        test-smoke test-all test-disk-space test-error-record \
+        test-benchmark-manifest test-inspect-versions test-execution-plan \
+        test-checkpoint-cycle test-p0b test-f05 test-f05b test-f06 test-f06a test-f06b test-f06c test-f08 test-f09a test-f09b test-f09c test-f09d test-cli-stabilization test-config \
+        test-output-directories test-dry-run clean-tmp clean help
 
 all: help
 
@@ -212,16 +226,160 @@ clean-tmp:
 	@echo 'Cleaning temporary build/cache directory ($(TMP_DIR))...'
 	@rm -rf $(TMP_DIR)
 
+## lint: Run all static analysis and linting checks (shellcheck, bash syntax, def syntax, python)
+lint: lint-bash lint-shellcheck lint-defs lint-python
+
+## lint-bash: Validate bash syntax of pipeline shell scripts
+lint-bash:
+	bash -n run_metagenomics_pipeline.sh
+
+## lint-shellcheck: Run ShellCheck static analysis on pipeline shell scripts
+lint-shellcheck:
+	shellcheck run_metagenomics_pipeline.sh
+
+## lint-defs: Verify Apptainer/Singularity definition file syntax
+lint-defs:
+	bash scripts/check_def_syntax.sh
+
+## lint-python: Verify Python compilation of scripts and tests
+lint-python:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -c 'import ast, pathlib, sys; [compile(ast.parse(pathlib.Path(p).read_bytes(), filename=p), p, "exec", dont_inherit=True) for p in sys.argv[1:]]' scripts/*.py tests/*.py tests/*/*.py
+
+## test-unit: Run pure unit test suite (isolated models, schema, functions)
+test-unit:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests/unit -v
+
+## test-integration: Run CLI integration test suite (argument parsing, plan/version CLI, checkpoint cycle)
+test-integration:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests/integration -v
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_execution_checkpoint_cycle
+
+## test-container: Alias for test-containers
+test-container: test-containers
+
+## test-disk-space: Run unit tests for disk space report manager
+test-disk-space:
+	@if [ -f tests/test_write_disk_space_report.py ]; then PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_write_disk_space_report; else PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.unit.test_write_disk_space_report; fi
+
 ## test-error-record: Run unit tests for structured fatal error recording
 test-error-record:
-	python3 -m unittest -v tests.test_write_error_record
+	@if [ -f tests/test_write_error_record.py ]; then PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_write_error_record; else echo "Skipping: tests/test_write_error_record.py not present"; fi
 
 ## test-benchmark-manifest: Run unit tests for benchmark manifest recording
 test-benchmark-manifest:
-	python3 -m unittest -v tests.test_write_benchmark_manifest
+	@if [ -f tests/test_write_benchmark_manifest.py ]; then PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_write_benchmark_manifest; else echo "Skipping: tests/test_write_benchmark_manifest.py not present"; fi
 
-## test: Run test suite
-test: test-error-record test-benchmark-manifest
+## test-inspect-versions: Run unit tests for version and runtime inspector
+test-inspect-versions:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_inspect_versions
+
+## test-execution-plan: Run unit tests for execution plan
+test-execution-plan:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_execution_plan
+
+## test-checkpoint-cycle: Run end-to-end execution, identity, and checkpoint reuse stub tests
+test-checkpoint-cycle:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_execution_checkpoint_cycle
+
+## test-p0b: Run focused P0-B execution, identity, container policy, and checkpoint cycle test suite
+test-p0b:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v tests.test_execution_checkpoint_cycle
+
+## test-f05: Run focused F-05 and F-05B resource resolution, mode parity, and cgroup tests
+test-f05:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v tests.test_execution_checkpoint_cycle.TestF05UnitTests tests.test_execution_checkpoint_cycle.TestF05ModeParity tests.test_execution_checkpoint_cycle.TestF05CheckpointCycle tests.test_execution_checkpoint_cycle.TestF05ReadOnly tests.test_execution_checkpoint_cycle.TestF05CgroupAndScheduler tests.test_execution_checkpoint_cycle.TestF05BExactOutcomes tests.test_execution_checkpoint_cycle.TestF05BCornerCases tests.test_execution_checkpoint_cycle.TestF05CFinalMinimumSub1GiB
+
+## test-f05b: Run focused F-05B hard-limit, multi-candidate detection, and precedence tests
+test-f05b:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v tests.test_execution_checkpoint_cycle.TestF05BExactOutcomes tests.test_execution_checkpoint_cycle.TestF05BCornerCases tests.test_execution_checkpoint_cycle.TestF05ModeParity tests.test_execution_checkpoint_cycle.TestF05CgroupAndScheduler tests.test_execution_checkpoint_cycle.TestF05CFinalMinimumSub1GiB
+
+## test-f06a: Run focused F-06A BAM manifest parsing, fingerprint, Bash adapter, transport, mode-parity, and checkpoint tests
+test-f06a:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v \
+		tests.test_external_input_fingerprints.TestBamManifestParsing \
+		tests.test_external_input_fingerprints.TestBamManifestFingerprint \
+		tests.test_external_input_fingerprints.TestBamManifestBashAdapter \
+		tests.test_external_input_fingerprints.TestBamManifestModeParity \
+		tests.test_external_input_fingerprints.TestBamManifestCheckpointCycle \
+		tests.test_external_input_fingerprints.TestF06SBamAdapterAndTransport
+
+## test-f06b: Run focused F-06B external bins discovery, FASTA validator, Bash adapter, cache materialization, invalid-lifecycle, mode-parity, checkpoint, and concurrency tests
+test-f06b:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v \
+		tests.test_external_input_fingerprints.TestExternalBinsDiscovery \
+		tests.test_external_input_fingerprints.TestExternalBinsFastaContract \
+		tests.test_external_input_fingerprints.TestExternalBinsFingerprint \
+		tests.test_external_input_fingerprints.TestExternalBinsBashAdapter \
+		tests.test_external_input_fingerprints.TestExternalBinsModeParity \
+		tests.test_external_input_fingerprints.TestExternalBinsCheckpointCycle \
+		tests.test_external_input_fingerprints.TestF06SBinsCacheAndMaterialization \
+		tests.test_external_input_fingerprints.TestF06SInvalidExternalInputLifecycle \
+		tests.test_external_input_fingerprints.TestF06SHardeningAndGraph.test_fasta_rejects_nbsp_and_unicode_whitespace_allows_ascii \
+		tests.test_external_input_fingerprints.TestF06TCacheTransactions \
+		tests.test_external_input_fingerprints.TestF06UConcurrencyAndValidation \
+		tests.test_external_input_fingerprints.TestF06VRunLockAndGenerationLeases \
+		tests.test_external_input_fingerprints.TestF06WCheckpointLeaseAndSignals
+
+## test-f06c: Run focused F-06C ownership, invalid-lifecycle, deferred-materialization, 04_mapping, read-only, hardening, concurrency, and performance tests
+test-f06c:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v \
+		tests.test_external_input_fingerprints.TestExternalInputGraphOwnership \
+		tests.test_external_input_fingerprints.TestExternalInputReadOnly \
+		tests.test_external_input_fingerprints.TestExternalInputPerformanceContract \
+		tests.test_external_input_fingerprints.TestF06SInvalidExternalInputLifecycle \
+		tests.test_external_input_fingerprints.TestF06SBinsCacheAndMaterialization.test_no_premature_materialization_when_blocked_downstream \
+		tests.test_external_input_fingerprints.TestF06SBinsCacheAndMaterialization.test_normalized_destination_collision_rejected_before_materialization \
+		tests.test_external_input_fingerprints.TestF06SHardeningAndGraph \
+		tests.test_external_input_fingerprints.TestF06TCacheTransactions \
+		tests.test_external_input_fingerprints.TestF06UConcurrencyAndValidation \
+		tests.test_external_input_fingerprints.TestF06VRunLockAndGenerationLeases \
+		tests.test_external_input_fingerprints.TestF06WCheckpointLeaseAndSignals
+
+## test-f06: Run complete F-06 external composite input fingerprinting suite
+test-f06:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v tests.test_external_input_fingerprints
+
+## test-f08: Run focused F-08 stage-graph, applicability, and execution-range contract suite
+test-f08:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v tests.test_f08_stage_graph
+
+## test-f09a: Run focused F-09A declarative output-ownership registry and read-only cleanup planning tests
+test-f09a:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -B -m unittest -v tests.test_f09_output_registry
+
+## test-f09b: Run focused F-09B isolated staging, staged validation, recoverable publication, and checkpoint ordering tests
+test-f09b:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v \
+		tests.test_f09_staging_publication
+
+.PHONY: test-f09c
+
+## test-f09c: Run focused F-09C ownership-aware executable cleanup and safe restart tests
+test-f09c:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v \
+		tests.test_f09_cleanup_restart
+
+.PHONY: test-f09d
+
+## test-f09d: Run focused F-09D empty-result policies, marker validation, and applicability tests
+test-f09d:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v \
+		tests.test_f09_empty_result_policies
+
+## test-cli-stabilization: Run CLI stabilization and baseline precedence tests
+test-cli-stabilization:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_cli_stabilization
+
+## test-config: Run configuration resolver and schema test suite
+test-config:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_resolve_config
+
+## test-output-directories: Run on-demand output directory materialization tests
+test-output-directories:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.test_output_directories
+
+## test: Run unit, integration, plan, output-directory, and smoke test suites
+test: test-unit test-integration test-execution-plan test-output-directories test-smoke
 
 ## test-dry-run: Check Bash syntax and execute a pipeline dry-run (--dry-run)
 test-dry-run:
@@ -261,9 +419,12 @@ test-dry-run:
 	  $(FASTP_ARGS) \
 	  $(BAM_ARGS) \
 	  $(FORCE_STAGE_ARGS) \
+	  $(START_FROM_ARGS) \
+	  $(STOP_AFTER_ARGS) \
 	  $(RESTART_FROM_ARGS) \
 	  $(TMPDIR_ARGS) \
 	  $(KEEP_TEMPORARY_ARGS) \
+	  $(CONFIG_ARGS) \
 	  $(DATABASE_ARGS) \
 	  --outdir "$(OUTDIR)" \
 	  --dry-run
@@ -315,3 +476,10 @@ help:
 	@echo '  make test-dry-run PROFILE=assembly RUN_MAPPING=false JGI_DEPTH_FILE=/data/depth.txt BINNERS=vamb'
 	@echo '  make test-dry-run PROFILE=assembly RUN_MAPPING=false JGI_DEPTH_FILE=/data/depth.txt BINNERS=vamb FORCE_STAGE=vamb'
 	@echo '  make test-dry-run PROFILE=assembly RUN_MAPPING=false BAM_MANIFEST=/data/bams.tsv BINNERS=comebin RESTART_FROM=comebin'
+
+## test-smoke: Run smoke test suite (end-to-end plan and dry-run with smoke fixtures)
+test-smoke:
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v tests.smoke.test_smoke
+
+## test-all: Run all 5 test layers (lint, unit, integration, container, smoke)
+test-all: lint test-unit test-integration test-containers test-smoke
