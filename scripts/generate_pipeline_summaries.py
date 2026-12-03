@@ -485,6 +485,12 @@ def run_mag(args):
         print("[ERROR] No MAG IDs found in quality report or filtering manifest.", file=sys.stderr)
         sys.exit(1)
 
+    zero_retained_mags = bool(
+        args.filtering_enabled
+        and filter_data
+        and not any(ret for ret, _ in filter_data.values())
+    )
+
     # GTDB-Tk
     gtdb_data = {}  # mag_id -> dict(...)
     if args.gtdbtk_enabled:
@@ -494,7 +500,7 @@ def run_mag(args):
                 fp = os.path.join(args.gtdbtk_dir, fname)
                 if os.path.isfile(fp) and os.path.getsize(fp) > 0:
                     gtdb_files.append(fp)
-        if not gtdb_files and not args.dry_run:
+        if not gtdb_files and not args.dry_run and not zero_retained_mags:
             print(f"[ERROR] No valid GTDB-Tk summary TSV files found in {args.gtdbtk_dir}", file=sys.stderr)
             sys.exit(3)
 
@@ -556,7 +562,7 @@ def run_mag(args):
     samples = parse_sample_manifest(args.sample_manifest)
     coverm_data = {}  # mag_id -> {sample_id -> {metric -> value}}
     coverm_files = []
-    if args.coverm_enabled:
+    if args.coverm_enabled and not zero_retained_mags:
         cov_dir = args.coverm_dir
         if not cov_dir or not os.path.isdir(cov_dir):
             if args.dry_run:
@@ -1081,6 +1087,17 @@ def run_overview(args):
             add_row("stages", f"{stg}.duration_seconds", duration_map[stg], "run_status", "available")
         add_row("stages", f"{stg}.checkpoint", chk_file if chk_exists else "none", "checkpoint", chk_status)
         add_row("stages", f"{stg}.validation_status", "passed" if chk_exists else ("not-applicable" if act == "not-applicable" else "pending"), "checkpoint", chk_status)
+        cfg_file = os.path.join(chk_dir, f"{stg}.config")
+        if os.path.isfile(cfg_file):
+            try:
+                with open(cfg_file, "r", encoding="utf-8") as cf:
+                    for cline in cf:
+                        if cline.startswith("f09d_empty_outcome="):
+                            add_row("stages", f"{stg}.empty_outcome", cline.split("=", 1)[1].strip(), "checkpoint", "available")
+                        elif cline.startswith("f09d_empty_reason_code="):
+                            add_row("stages", f"{stg}.empty_reason_code", cline.split("=", 1)[1].strip(), "checkpoint", "available")
+            except OSError:
+                pass
 
     # 5. Outputs
     tax_tsv = os.path.join(out_dir, "taxonomy_summary.tsv")
