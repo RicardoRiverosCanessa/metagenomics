@@ -150,7 +150,7 @@ class TestModelSchemaValidation(unittest.TestCase):
             ckpt = "valid" if act == "reuse" else "missing"
             conf = False if act == "disabled" else True
             appl = "not-applicable" if act == "not-applicable" else "applicable"
-            req_flag = False if act in {"disabled", "not-applicable"} else True
+            req_flag = False if act in {"disabled", "not-applicable", "out-of-range"} else True
             doc = make_valid_plan_doc([
                 make_valid_stage_record(
                     planned_action=act,
@@ -175,7 +175,8 @@ class TestModelSchemaValidation(unittest.TestCase):
         # Applicability
         for appl in VALID_APPLICABILITY:
             req_flag = False if appl == "not-applicable" else True
-            doc = make_valid_plan_doc([make_valid_stage_record(applicability=appl, required=req_flag)])
+            plan_act = "not-applicable" if appl == "not-applicable" else "run"
+            doc = make_valid_plan_doc([make_valid_stage_record(applicability=appl, required=req_flag, planned_action=plan_act)])
             validate_execution_plan(doc)
         with self.assertRaises(ExecutionPlanValidationError):
             validate_execution_plan(make_valid_plan_doc([make_valid_stage_record(applicability="unknown")]))
@@ -652,6 +653,8 @@ class TestCLISideEffectsAndInvocations(unittest.TestCase):
         cmd = [str(SCRIPT_PATH)] + args
         env = dict(os.environ)
         # Avoid SIF container resolution issues in testing environment
+        env.setdefault("SIF_DIR", os.path.join(self.test_dir, "empty_sif_dir"))
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         res = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -765,6 +768,199 @@ class TestCLISideEffectsAndInvocations(unittest.TestCase):
             res.returncode, 1,
             f"Expected exit code 1 for blocked plan under --strict-plan, got {res.returncode}. Stderr: {res.stderr}"
         )
+
+
+class TestP0LifecycleAndExecutabilityRegressions(unittest.TestCase):
+    """Focused regressions for P0-A through P0-E canonical identity and executability contracts."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="metanexus_p0_plan_")
+        self.root = Path(self._tmp.name)
+        self.reads_dir = self.root / "reads"
+        self.kraken_db = self.root / "kraken_db"
+        self.conda_prefix = self.root / "conda_prefix"
+        self.stub_bin = self.root / "stub_bin"
+        self.empty_sif = self.root / "empty_sif"
+        self.outdir = self.root / "outdir"
+        for d in (self.reads_dir, self.kraken_db, self.conda_prefix / "conda-meta", self.stub_bin, self.empty_sif):
+            d.mkdir(parents=True, exist_ok=True)
+
+        import gzip
+        import stat
+        payload = b"@r1\n" + (b"ACGT" * 25) + b"\n+\n" + (b"I" * 100) + b"\n"
+        (self.reads_dir / "s1_R1.fastq.gz").write_bytes(gzip.compress(payload, mtime=0))
+        (self.reads_dir / "s1_R2.fastq.gz").write_bytes(gzip.compress(payload, mtime=0))
+
+        for kf in ("hash.k2d", "opts.k2d", "taxo.k2d"):
+            (self.kraken_db / kf).write_bytes(f"{kf}-stub\n".encode("utf-8"))
+        (self.kraken_db / "VERSION").write_text("stub-db-1.0\n", encoding="utf-8")
+
+        (self.conda_prefix / "conda-meta" / "stub.json").write_text(
+            json.dumps({"name": "stub", "version": "1.0.0", "build": "0", "channel": "conda-forge"}),
+            encoding="utf-8",
+        )
+
+        for tool, ver in (("fastp", "0.23.4"), ("megahit", "1.2.9"), ("kraken2", "2.1.3"), ("bracken", "2.9"), ("mamba", "1.5.8")):
+            p = self.stub_bin / tool
+            p.write_text(f"#!/usr/bin/env bash\necho '{tool} {ver}'\n", encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _env(self):
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["SIF_DIR"] = str(self.empty_sif)
+        env["CONDA_PREFIX"] = str(self.conda_prefix)
+        env["CONDA_DEFAULT_ENV"] = "stub_env"
+        env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        for k in ("KRAKEN2_DB", "CHECKM2_DB", "GTDBTK_DATA_PATH"):
+            env.pop(k, None)
+        return env
+
+    def _base_flags(self, include_db=True):
+        args = [
+            "--engine", "mamba",
+            "--reads-dir", str(self.reads_dir),
+            "--outdir", str(self.outdir),
+            "--no-mapping", "--no-binning", "--no-reassembly",
+            "--no-checkm2", "--no-mag-filtering", "--no-gtdbtk",
+            "--no-coverm", "--no-summary",
+        ]
+        if include_db:
+            args.extend(["--kraken2-db", str(self.kraken_db)])
+        return args
+
+    def test_identity_resolution_freeze_preconditions_and_inventories(self):
+        probe = r"""
+set -euo pipefail
+script_path="$1"
+shift
+source "${script_path}" "$@"
+resolve_binning_configuration
+calculate_stage_needs
+collect_execution_plan
+
+# 1. Plan is frozen and executable
+[[ "${PLAN_IS_FROZEN}" == "true" ]]
+[[ "${PLAN_EXECUTABLE}" == "true" ]]
+
+# 2. Every stage in STAGE_IDS has frozen preconditions and explicit frozen external status
+for sid in "${STAGE_IDS[@]}"; do
+    [[ -n "${STAGE_PRECONDITIONS[$sid]:-}" ]]
+    [[ -n "${STAGE_FROZEN_EXTERNAL_STATUS[$sid]:-}" ]]
+done
+
+# 3. Database status participates in frozen preconditions
+[[ "${STAGE_PRECONDITIONS[03_kraken2]}" == *"database=available"* ]]
+[[ "${STAGE_PRECONDITIONS[03_kraken2]}" == *"stub-db-1.0"* ]]
+
+# 4. External input status distinguishes resolved vs none vs not-applicable
+[[ "${STAGE_FROZEN_EXTERNAL_STATUS[01_fastp]}" == "resolved" ]]
+[[ -n "${STAGE_FROZEN_EXTERNAL[01_fastp]}" ]]
+[[ "${STAGE_FROZEN_EXTERNAL_STATUS[02_megahit]}" == "none" ]]
+[[ -z "${STAGE_FROZEN_EXTERNAL[02_megahit]}" ]]
+[[ "${STAGE_FROZEN_EXTERNAL_STATUS[04_mapping]}" == "not-applicable" ]]
+
+# 5. Software and database inventories consume resolved identity records
+build_inventory_rows
+(( ${#SOFTWARE_INVENTORY_ROWS[@]} >= 4 ))
+(( ${#DATABASE_INVENTORY_ROWS[@]} == 1 ))
+[[ "${DATABASE_INVENTORY_ROWS[0]}" == *"03_kraken2"*"kraken2-bracken"*"stub-db-1.0"*"available"* ]]
+echo "LIFECYCLE_PROBE_OK"
+"""
+        res = subprocess.run(
+            ["bash", "-c", probe, "probe", str(SCRIPT_PATH)] + self._base_flags(include_db=True),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        self.assertEqual(res.returncode, 0, f"Probe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("LIFECYCLE_PROBE_OK", res.stdout)
+
+    def test_blocked_stage_executability_descriptive_plan_and_dry_run_contract(self):
+        # Descriptive --plan exits 0 even when blocked, and all planned_action values stay canonical
+        plan_res = subprocess.run(
+            ["bash", str(SCRIPT_PATH), "--plan", "--plan-format", "json"] + self._base_flags(include_db=False),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
+        doc = json.loads(plan_res.stdout)
+        self.assertFalse(doc["executable"])
+        for stg in doc["plan"]:
+            self.assertIn(stg["planned_action"], VALID_PLANNED_ACTIONS)
+        by_id = {s["stage_id"]: s for s in doc["plan"]}
+        self.assertEqual(by_id["03_kraken2"]["planned_action"], "blocked")
+        self.assertEqual(by_id["03_kraken2"]["reason_code"], "database-not-configured")
+
+        # --dry-run does not treat blocked as executable or ready
+        dry_res = subprocess.run(
+            ["bash", str(SCRIPT_PATH), "--dry-run"] + self._base_flags(include_db=False),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        combined = dry_res.stdout + dry_res.stderr
+        self.assertEqual(dry_res.returncode, 1)
+        self.assertIn("03_kraken2", combined)
+        self.assertIn("database-not-configured", combined)
+        self.assertNotIn("Pre-flight OK", combined)
+        self.assertNotIn("Would remove checkpoint and manifest for 03_kraken2", combined)
+        self.assertFalse(self.outdir.exists())
+
+    def test_unresolved_identity_and_missing_lifecycle_state_trigger_internal_error(self):
+        # Missing frozen external status -> internal lifecycle error (exit 3), distinct from status=none
+        missing_state_probe = r"""
+set -euo pipefail
+script_path="$1"
+shift
+source "${script_path}" "$@"
+resolve_binning_configuration
+calculate_stage_needs
+collect_execution_plan
+unset 'STAGE_FROZEN_EXTERNAL_STATUS[02_megahit]'
+is_done 02_megahit
+"""
+        res1 = subprocess.run(
+            ["bash", "-c", missing_state_probe, "probe", str(SCRIPT_PATH)] + self._base_flags(include_db=True),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        self.assertEqual(res1.returncode, 3, f"Expected exit 3, got {res1.returncode}: {res1.stderr}")
+
+        # Unresolved required tool identity reaching mark_done -> internal lifecycle error (exit 3)
+        unresolved_mark_done_probe = r"""
+set -euo pipefail
+script_path="$1"
+shift
+source "${script_path}" "$@"
+resolve_binning_configuration
+calculate_stage_needs
+collect_execution_plan
+mkdir -p "${ASSEMBLY_DIR}" "${CHECKPOINT_DIR}"
+printf '>c1\nACGT\n' > "${ASSEMBLY_DIR}/final.contigs.fa"
+ID_VERSION["02_megahit|megahit"]="unknown"
+ID_RUNTIME_FINGERPRINT["02_megahit|megahit"]="unknown"
+STAGE_PRECONDITIONS["02_megahit"]="$(_format_stage_precondition_snapshot 02_megahit)"
+mark_done 02_megahit
+"""
+        res2 = subprocess.run(
+            ["bash", "-c", unresolved_mark_done_probe, "probe", str(SCRIPT_PATH)] + self._base_flags(include_db=True),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        self.assertEqual(res2.returncode, 3, f"Expected exit 3, got {res2.returncode}: {res2.stderr}")
+        self.assertFalse((self.outdir / ".checkpoints" / "02_megahit.done").exists())
 
 
 if __name__ == "__main__":

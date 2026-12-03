@@ -87,14 +87,14 @@ class TestVersionExtraction(unittest.TestCase):
 
 class TestCommandExecutionWithLimits(unittest.TestCase):
     def test_run_command_success(self):
-        rc, out, timed_out = run_command_with_limits([sys.executable, "-c", "print('hello 1.0.0')"], timeout=5.0)
+        rc, out, timed_out = run_command_with_limits([sys.executable, "-B", "-c", "print('hello 1.0.0')"], timeout=5.0)
         self.assertEqual(rc, 0)
         self.assertFalse(timed_out)
         self.assertIn("hello 1.0.0", out)
 
     def test_run_command_timeout(self):
         rc, out, timed_out = run_command_with_limits(
-            [sys.executable, "-c", "import time; time.sleep(3)"],
+            [sys.executable, "-B", "-c", "import time; time.sleep(3)"],
             timeout=0.2,
         )
         self.assertTrue(timed_out)
@@ -102,7 +102,7 @@ class TestCommandExecutionWithLimits(unittest.TestCase):
     def test_run_command_truncation(self):
         # Generate 100 KB of text and verify it is truncated at 1000 bytes
         rc, out, timed_out = run_command_with_limits(
-            [sys.executable, "-c", "print('A' * 100000)"],
+            [sys.executable, "-B", "-c", "print('A' * 100000)"],
             timeout=5.0,
             max_bytes=1000,
         )
@@ -344,6 +344,7 @@ class TestCliExecution(unittest.TestCase):
     def test_cli_format_json(self):
         cmd = [
             sys.executable,
+            "-B",
             "-m",
             "scripts.inspect_versions",
             "--stages",
@@ -351,7 +352,9 @@ class TestCliExecution(unittest.TestCase):
             "--format",
             "json",
         ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 0)
         data = json.loads(res.stdout)
         self.assertEqual(data["pipeline"]["name"], "MetaNexus")
@@ -363,6 +366,7 @@ class TestCliExecution(unittest.TestCase):
         try:
             cmd = [
                 sys.executable,
+                "-B",
                 "-m",
                 "scripts.inspect_versions",
                 "--stages",
@@ -371,7 +375,9 @@ class TestCliExecution(unittest.TestCase):
                 temp_sif_dir,
                 "--strict",
             ]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             self.assertEqual(res.returncode, EXIT_STRICT_FAILED)
         finally:
             shutil.rmtree(temp_sif_dir, ignore_errors=True)
@@ -382,6 +388,7 @@ class TestCliExecution(unittest.TestCase):
         try:
             cmd = [
                 sys.executable,
+                "-B",
                 "-m",
                 "scripts.inspect_versions",
                 "--stages",
@@ -389,7 +396,9 @@ class TestCliExecution(unittest.TestCase):
                 "--sif-dir",
                 temp_sif_dir,
             ]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             self.assertEqual(res.returncode, EXIT_OK)
         finally:
             shutil.rmtree(temp_sif_dir, ignore_errors=True)
@@ -397,12 +406,15 @@ class TestCliExecution(unittest.TestCase):
     def test_cli_invalid_format_exits_2(self):
         cmd = [
             sys.executable,
+            "-B",
             "-m",
             "scripts.inspect_versions",
             "--format",
             "invalid_format_name",
         ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, EXIT_USAGE_ERROR)
 
 
@@ -412,56 +424,73 @@ class TestBashPipelineVersionsCli(unittest.TestCase):
         cls.script_path = str(Path(__file__).resolve().parent.parent / "run_metagenomics_pipeline.sh")
 
     def test_bash_version_flag(self):
-        res = subprocess.run([self.script_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run([self.script_path, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 0)
         self.assertIn("MetaNexus", res.stdout)
         self.assertIn("0.3.2", res.stdout)
         self.assertIn("development", res.stdout)
 
     def test_bash_short_v_flag(self):
-        res = subprocess.run([self.script_path, "-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run([self.script_path, "-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 0)
         self.assertIn("MetaNexus", res.stdout)
         self.assertIn("0.3.2", res.stdout)
 
     def test_bash_profile_and_version(self):
-        res = subprocess.run([self.script_path, "--profile", "full", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run([self.script_path, "--profile", "full", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 0)
         self.assertIn("MetaNexus", res.stdout)
 
     def test_bash_version_and_versions_conflict_exits_2(self):
-        res1 = subprocess.run([self.script_path, "--version", "--versions"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res1 = subprocess.run([self.script_path, "--version", "--versions"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res1.returncode, 2)
         self.assertIn("Cannot combine", res1.stderr)
 
-        res2 = subprocess.run([self.script_path, "-V", "--versions"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res2 = subprocess.run([self.script_path, "-V", "--versions"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res2.returncode, 2)
         self.assertIn("Cannot combine", res2.stderr)
 
     def test_bash_versions_help_exits_0(self):
-        res = subprocess.run([self.script_path, "--versions", "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run([self.script_path, "--versions", "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 0)
         self.assertIn("Version & Runtime Inspection", res.stdout)
         self.assertIn("--versions", res.stdout)
 
     def test_bash_general_help_exits_0(self):
-        res = subprocess.run([self.script_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run([self.script_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 0)
         self.assertIn("MetaNexus", res.stdout)
         self.assertIn("--versions", res.stdout)
 
     def test_bash_versions_format_invalid_exits_2(self):
-        res = subprocess.run([self.script_path, "--versions", "--versions-format", "unsupported_fmt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        res = subprocess.run([self.script_path, "--versions", "--versions-format", "unsupported_fmt"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(res.returncode, 2)
 
     def test_bash_versions_json_does_not_create_outdir(self):
         test_outdir = os.path.join(tempfile.gettempdir(), f"test_outdir_check_{os.getpid()}")
         try:
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             res = subprocess.run(
                 [self.script_path, "--versions", "--profile", "taxonomy", "--versions-format", "json", "-o", test_outdir],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=env,
             )
             self.assertEqual(res.returncode, 0)
             data = json.loads(res.stdout)
