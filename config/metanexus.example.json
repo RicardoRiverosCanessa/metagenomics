@@ -1,0 +1,19 @@
+{
+  "schema_version": "1",
+  "profile": "taxonomy",
+  "description": "Example only; review paths and enabled stages before execution.",
+  "settings": {
+    "reads_dir": "./reads",
+    "outdir": "./metagenomics_out",
+    "threads": 4,
+    "memory": 16,
+    "engine": "apptainer",
+    "sif_dir": "./containers",
+    "kraken2_db": "./databases/kraken2",
+    "run_fastp": true,
+    "run_kraken2": true,
+    "run_bracken": true,
+    "run_taxonomy_summary": true,
+    "keep_temporary": false
+  }
+}
